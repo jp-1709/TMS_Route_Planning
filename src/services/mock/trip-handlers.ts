@@ -210,8 +210,7 @@ export const tripHandlers: Record<string, (db: MockDb, args: Args) => unknown> =
 }
 
 /** Trips that should have moved on by now. */
-export function openTrips(db: MockDb, today: string) {
-  const clock = now()
+export function openTrips(db: MockDb, today: string, clock = now()) {
   const old = db.trips.filter((x) => (x.status === 'Dispatched' && x.planned_end < clock) || ((x.status === 'Planned' || x.status === 'Loading') && x.movement_date < today))
   return old.length ? [{ kind: 'trip_open', count: old.length, ref: old.map((x) => x.movement_date).sort()[0] }] : []
 }

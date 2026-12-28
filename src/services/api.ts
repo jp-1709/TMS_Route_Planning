@@ -30,7 +30,9 @@ function transport(): Promise<Transport> {
             csrfToken: () => (globalThis as { csrf_token?: string }).csrf_token,
           }),
         )
-      : import('./mockTransport').then((m) => m.createMockTransport())
+      : import.meta.env.VITE_API_MODE === 'live'
+        ? import('./liveTransport').then((m) => m.createLiveTransport({ baseUrl: import.meta.env.VITE_FRAPPE_BASE_URL ?? '' }))
+        : import('./mockTransport').then((m) => m.createMockTransport())
   return current
 }
 /** For tests and for the demo's "Reset data". */

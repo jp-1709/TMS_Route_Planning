@@ -2,7 +2,8 @@ import { round } from '@/domain/cbm'
 import { mean, onTimeRate, orderFlow, recordIncomplete } from '@/domain/report'
 import { isOverCapacity } from '@/domain/utilization'
 import { addDays } from '@/lib/time'
-import type { DayDoc, DistributionOrder, Trip, TripReportDoc } from '../types'
+import type { LatLng } from '@/domain/geo'
+import type { DayDoc, DayTripDoc, DistributionOrder, Trip, TripReportDoc } from '../types'
 import { now, type MockDb } from './db'
 import { positionsOf } from './positions'
 
@@ -11,7 +12,8 @@ const sum = <T>(list: readonly T[], of: (x: T) => number) => list.reduce((n, x) 
 const index = <T extends { name: string }>(list: readonly T[]) => new Map(list.map((x) => [x.name, x]))
 const live = (x: Trip) => x.status !== 'Draft' && x.status !== 'Cancelled'
 
-async function day(db: MockDb, date: string): Promise<DayDoc> {
+/** `at` is the time of the answer. `positionsFor` finds the trucks on the road, by trip. */
+export async function dayDoc(db: MockDb, date: string, at: string, positionsFor: (trips: readonly Trip[], home: LatLng) => Promise<Map<string, DayTripDoc['position']>>): Promise<DayDoc> {
   const orders = db.orders.filter((o) => o.shipment_date === date && o.status !== 'Cancelled')
   const outlets = index(db.outlets)
   const trips = db.trips.filter((x) => x.movement_date === date && x.status !== 'Cancelled')
@@ -21,8 +23,7 @@ async function day(db: MockDb, date: string): Promise<DayDoc> {
   // Known item with size and weight, and an outlet the map can find.
   const complete = (o: DistributionOrder) => outlets.get(o.outlet)?.latitude != null && o.items.every((l) => l.cbm && l.weight_kg)
   const home = db.warehouses[0]!
-  const at = now()
-  const positions = await positionsOf(trips, { lat: home.latitude, lng: home.longitude }, at)
+  const positions = await positionsFor(trips, { lat: home.latitude, lng: home.longitude })
   return {
     now: at,
     kpi: {
@@ -42,7 +43,10 @@ async function day(db: MockDb, date: string): Promise<DayDoc> {
 }
 
 export const reportHandlers: Record<string, (db: MockDb, args: Args) => unknown> = {
-  'reports.day': (db, { date }) => day(db, String(date)),
+  'reports.day': (db, { date }) => {
+    const at = now()
+    return dayDoc(db, String(date), at, (trips, home) => positionsOf(trips, home, at))
+  },
 
   /** A trip matches a brand when it carries at least one order of it. Its figures are always those of the whole truck. */
   'reports.trips': (db, { from, to, customer, brand, vehicle, driver, start = 0, page_length = 500 }) => {

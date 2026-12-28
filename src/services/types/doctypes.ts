@@ -427,6 +427,8 @@ export interface Session {
   /** Server clock when the session was read, `YYYY-MM-DD HH:mm:ss`. Without it the device clock is used. */
   now?: string
   demo: boolean
+  /** Set when the app works directly on ERPNext records. */
+  live?: boolean
 }
 
 export interface AttentionItem {

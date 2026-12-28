@@ -62,7 +62,7 @@ function Trip({ trip, tab, onTab }: { trip: TripModel; tab: TripTab; onTab: (t?:
       <div className="min-h-0 flex-1 overflow-y-auto">
         <header className="flex flex-wrap items-start gap-x-4 gap-y-2 px-4 pt-3 pb-3">
           <div className="me-auto min-w-0">
-            <p className="text-sm text-muted"><Link to="/trips" search={{ date: trip.movementDate }} className="hover:underline">{t('Trips')}</Link> / <Link to="/planning/$planId" params={{ planId: trip.plan.name }} className="font-mono hover:underline">{trip.plan.planName}</Link></p>
+            <p className="text-sm text-muted"><Link to="/trips" search={{ date: trip.movementDate }} className="hover:underline">{t('Trips')}</Link> / {trip.plan.name ? <Link to="/planning/$planId" params={{ planId: trip.plan.name }} className="font-mono hover:underline">{trip.plan.planName}</Link> : t('No route plan')}</p>
             <h1 className="flex flex-wrap items-center gap-3 text-xl font-semibold"><span className="font-mono">{trip.name}</span><TripBadge status={status} />{late !== null && isLate(late, threshold) && <Late minutes={late} />}</h1>
           </div>
           <Button onClick={() => setForm('sheet')}><Printer /> {t('Trip sheet')}</Button>

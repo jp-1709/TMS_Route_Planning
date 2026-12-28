@@ -2,7 +2,7 @@
 
 Transport management console for ILS Barka DC. React, TypeScript (strict), Tailwind v4, TanStack Start/Router/Query/Table/Virtual.
 
-All five phases are built: Control Tower, Orders, Import Center, Planning (wizard, engine, plan board with map), Trips (loading, dispatch, stop results, closing), Reports (Trip List, customer KPI pack), Fleet, Masters and Settings. It runs on a seeded demo backend in the browser. Connecting Frappe is the open step: see [docs/frappe-api.md](docs/frappe-api.md).
+All five phases are built: Control Tower, Orders, Import Center, Planning (wizard, engine, plan board with map), Trips (loading, dispatch, stop results, closing), Reports (Trip List, customer KPI pack), Fleet, Masters and Settings. It runs on a seeded demo backend in the browser. It can also show and edit the records of an ERPNext site: see [docs/live-connection.md](docs/live-connection.md). What is still open is in [docs/frappe-api.md](docs/frappe-api.md).
 
 ## Run
 
@@ -20,7 +20,8 @@ npm run build:standalone  # dist-standalone/: static demo, no server needed
 
 | Variable | Values |
 |---|---|
-| `VITE_API_MODE` | `mock` (default) or `frappe` |
+| `VITE_API_MODE` | `mock` (default), `live` (ERPNext as it is, see [docs/live-connection.md](docs/live-connection.md)) or `frappe` (needs the methods of docs/frappe-api.md) |
+| `FRAPPE_SITE_URL` | Development only. The ERPNext site that `npm run dev` passes API and sign-in requests to |
 | `VITE_FRAPPE_BASE_URL` | Site address. Empty when Frappe serves the app itself |
 | `VITE_MAP_STYLE_URL` | Any MapLibre style, such as the OpenStreetMap-based `https://tiles.openfreemap.org/styles/dark`, or your own Protomaps server. Empty uses the bundled street map of northern Oman, which needs no map service. It also takes over when the service cannot be reached |
 

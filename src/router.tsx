@@ -8,7 +8,11 @@ import { STALE } from './services/queryKeys'
 export function createQueryClient() {
   // A lost Frappe session ends every request the same way: send the user to the login page once.
   const onError = (e: unknown) => {
-    if (e instanceof ApiError && e.kind === 'auth') window.location.assign(`${import.meta.env.VITE_FRAPPE_BASE_URL ?? ''}/login`)
+    if (e instanceof ApiError && e.kind === 'auth') {
+      const base = import.meta.env.VITE_FRAPPE_BASE_URL ?? ''
+      // Served from one address, the login page can lead back to this screen.
+      window.location.assign(`${base}/login${base ? '' : `?redirect-to=${encodeURIComponent(window.location.pathname)}`}`)
+    }
   }
   return new QueryClient({
     queryCache: new QueryCache({ onError }),

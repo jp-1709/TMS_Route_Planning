@@ -206,6 +206,28 @@ const requireEditable = (o: DistributionOrder) => {
   if (!isOrderEditable(o.status)) throw new ApiError('validation', `Order ${o.name} is ${o.status} and can no longer be changed.`)
 }
 
+/** Topics that wait for somebody, whatever their date. */
+export function attention(db: MockDb, today: string, clock: string) {
+  const out: object[] = []
+  const bad = (state: string) => state !== 'ok'
+  out.push(...openTrips(db, today, clock), ...tripAlerts(db, today))
+  const held = db.importBatches.filter((b) => b.status === 'Needs fix').length
+  if (held) out.push({ kind: 'import', count: held })
+  const trucks = db.vehicles.filter((v) => bad(expiryState(v.audit_expiry, today))).length
+  if (trucks) out.push({ kind: 'vehicle_expiry', count: trucks })
+  const licences = db.drivers.filter((d) => d.status !== 'Inactive' && bad(expiryState(d.licence_expiry, today))).length
+  if (licences) out.push({ kind: 'driver_expiry', count: licences })
+  const nameless = db.drivers.filter((d) => !d.employee_id).length
+  if (nameless) out.push({ kind: 'driver_id', count: nameless })
+  const flawed = db.items.filter((i) => !i.cbm || !i.weight_kg).length
+  if (flawed) out.push({ kind: 'item_data', count: flawed })
+  for (const p of db.plans) if (p.status === 'Draft' && p.unassigned.length) out.push({ kind: 'unassigned', count: p.unassigned.length, ref: p.name, label: p.plan_name })
+  const unmapped = new Set(db.outlets.filter((o) => o.latitude == null).map((o) => o.name))
+  const stuck = db.orders.filter((o) => o.status === 'Pending' && unmapped.has(o.outlet))
+  if (stuck.length) out.push({ kind: 'no_coordinates', count: stuck.length, ref: stuck[0]!.outlet, label: stuck[0]!.outlet_name })
+  return out
+}
+
 type Args = Record<string, unknown>
 export const handlers: Record<string, (db: MockDb, args: Args, signal?: AbortSignal) => unknown> = {
   ...importHandlers,
@@ -215,26 +237,7 @@ export const handlers: Record<string, (db: MockDb, args: Args, signal?: AbortSig
 
   'workspace.session': () => ({ user: DEMO_USER, full_name: 'Demo Planner', roles: ['Planner', 'Admin'], today: DEMO_TODAY, now: now(), demo: true }),
 
-  'workspace.attention': (db) => {
-    const out: object[] = []
-    const bad = (state: string) => state !== 'ok'
-    out.push(...openTrips(db, DEMO_TODAY), ...tripAlerts(db, DEMO_TODAY))
-    const held = db.importBatches.filter((b) => b.status === 'Needs fix').length
-    if (held) out.push({ kind: 'import', count: held })
-    const trucks = db.vehicles.filter((v) => bad(expiryState(v.audit_expiry, DEMO_TODAY))).length
-    if (trucks) out.push({ kind: 'vehicle_expiry', count: trucks })
-    const licences = db.drivers.filter((d) => d.status !== 'Inactive' && bad(expiryState(d.licence_expiry, DEMO_TODAY))).length
-    if (licences) out.push({ kind: 'driver_expiry', count: licences })
-    const nameless = db.drivers.filter((d) => !d.employee_id).length
-    if (nameless) out.push({ kind: 'driver_id', count: nameless })
-    const flawed = db.items.filter((i) => !i.cbm || !i.weight_kg).length
-    if (flawed) out.push({ kind: 'item_data', count: flawed })
-    for (const p of db.plans) if (p.status === 'Draft' && p.unassigned.length) out.push({ kind: 'unassigned', count: p.unassigned.length, ref: p.name, label: p.plan_name })
-    const unmapped = new Set(db.outlets.filter((o) => o.latitude == null).map((o) => o.name))
-    const stuck = db.orders.filter((o) => o.status === 'Pending' && unmapped.has(o.outlet))
-    if (stuck.length) out.push({ kind: 'no_coordinates', count: stuck.length, ref: stuck[0]!.outlet, label: stuck[0]!.outlet_name })
-    return out
-  },
+  'workspace.attention': (db) => attention(db, DEMO_TODAY, now()),
 
   'orders.tab_counts': (db, { filters, search }) =>
     Object.fromEntries(

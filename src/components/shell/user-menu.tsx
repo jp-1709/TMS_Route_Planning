@@ -22,7 +22,7 @@ export function UserMenu({ onShortcuts }: { onShortcuts: () => void }) {
         </Button>
       }
     >
-      <MenuLabel>{data?.full_name}, {data?.roles.map((r) => t(r)).join(', ')}</MenuLabel>
+      <MenuLabel>{[data?.full_name, ...(data?.roles ?? []).map((r) => t(r))].filter(Boolean).join(', ')}</MenuLabel>
       <MenuItem onSelect={() => setPrefs({ theme: theme === 'dark' ? 'light' : 'dark' })}>
         {theme === 'dark' ? <Sun /> : <Moon />}
         {theme === 'dark' ? t('Use light theme') : t('Use dark theme')}

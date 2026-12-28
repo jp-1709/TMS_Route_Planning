@@ -70,7 +70,7 @@ export function TripsPage({ search }: { search: TripsSearch }) {
     { id: 'late', header: t('Late'), width: 116, priority: 6, sortable: true, cell: (x) => (x.lateMinutes !== null && isLate(x.lateMinutes, threshold) ? <Late minutes={x.lateMinutes} /> : null) },
     { id: 'volume', header: t('Volume'), width: 90, priority: 7, align: 'end', sortable: true, cell: (x) => <span className={cn(x.volumeUtilization > 1 && 'text-danger')}>{fmtPct(x.volumeUtilization)}</span> },
     { id: 'weight', header: t('Weight'), width: 90, priority: 8, align: 'end', sortable: true, cell: (x) => <span className={cn(x.weightUtilization > 1 && 'text-danger')}>{fmtPct(x.weightUtilization)}</span> },
-    { id: 'plan', header: t('Plan'), width: 170, priority: 9, sortable: true, cell: (x) => <Link to="/planning/$planId" params={{ planId: x.plan }} tabIndex={-1} className="truncate font-mono hover:underline">{x.planName}</Link> },
+    { id: 'plan', header: t('Plan'), width: 170, priority: 9, sortable: true, cell: (x) => !x.plan ? <span className="text-muted">{t('No route plan')}</span> : <Link to="/planning/$planId" params={{ planId: x.plan }} tabIndex={-1} className="truncate font-mono hover:underline">{x.planName}</Link> },
   ], [client, threshold])
 
   const empty = (

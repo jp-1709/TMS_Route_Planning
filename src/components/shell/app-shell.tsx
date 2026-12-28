@@ -152,6 +152,7 @@ function WarehouseSwitcher() {
 
 function DemoNote() {
   const { data } = useSession()
+  if (data?.live) return <span className="shrink-0 rounded-sm border border-line-strong px-2 py-0.5 text-xs text-muted max-xl:hidden">{t('Live from ERPNext')}</span>
   if (!data?.demo) return null
   return <span className="shrink-0 rounded-sm border border-line-strong px-2 py-0.5 text-xs text-muted max-xl:hidden">{t('Demo data, today is {0}', fmtDate(data.today))}</span>
 }

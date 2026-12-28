@@ -1,9 +1,9 @@
 import { DOCTYPE, type DocTypeName } from '../transport'
-import type { ActivityEntry, FrappeDoc, FilterCondition, FilterValue, ListParams, SavedView } from '../types'
+import type { ActivityEntry, FrappeDoc, FilterCondition, FilterValue, ListParams, Outlet, SavedView } from '../types'
 import { addDays, parseWall, toWall } from '@/lib/time'
 import { buildSeed, DEMO_TODAY, type Seed } from './seed'
 
-export type MockDb = Seed & { savedViews: SavedView[]; activity: Map<string, ActivityEntry[]> }
+export type MockDb = Omit<Seed, 'outlets'> & { outlets: Outlet[]; savedViews: SavedView[]; activity: Map<string, ActivityEntry[]> }
 
 export const createDb = (): MockDb => ({ ...buildSeed(), savedViews: [], activity: new Map() })
 
