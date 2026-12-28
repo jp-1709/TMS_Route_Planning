@@ -1,0 +1,7 @@
+node_modules
+dist
+dist-standalone
+.output
+.tanstack
+test-results
+.env.local
