@@ -204,7 +204,8 @@ export function project(ctx: PlanContext, truck: Truck, stops: LayoutTrip['stops
     const job = ctx.jobs.get(id)
     block ??= job ? carryBlock(truck, job, ctx.places.get(job.outlet)) : null
   }
-  return { cbm, kg, block, changes: added.length > 0, over: utilizationBand(utilization(cbm, truck.cbm)) === 'over' || utilizationBand(utilization(kg, truck.kg)) === 'over' }
+  const limit = ctx.rules.signAbove ?? 1
+  return { cbm, kg, block, changes: added.length > 0, over: utilizationBand(utilization(cbm, truck.cbm * limit)) === 'over' || utilizationBand(utilization(kg, truck.kg * limit)) === 'over' }
 }
 
 /** Route colours. Trips are also numbered and named, so colour is never the only sign. */

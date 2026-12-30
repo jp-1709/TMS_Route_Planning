@@ -1,0 +1,940 @@
+diff --git a/quantbit_3pl/hooks.py b/quantbit_3pl/hooks.py
+index bfb4908..9766ef7 100644
+--- a/quantbit_3pl/hooks.py
++++ b/quantbit_3pl/hooks.py
+@@ -648,6 +648,7 @@ for _event in ("on_submit", "on_update_after_submit"):
+ 	_ext("Transport Request", _event, _DIST + "submit_jobs")
+ for _event in ("on_update", "on_update_after_submit", "on_cancel", "on_trash"):
+ 	_ext("Transport Trip", _event, _DIST + "sync_trip")
++	_ext("Transport Trip", _event, "quantbit_3pl.ils_tms.manual_job.show_truck")
+ 
+ # --- Standard Warehouse tree: every Facility / WMS Warehouse / Zone / Aisle / Bay / Rack / Level / Bin gets a Warehouse with the same ID ---
+ _WMS_TREE = "quantbit_3pl.warehouse_management_system.doctype.wms_warehouse.warehouse_tree."
+diff --git a/quantbit_3pl/ils_tms/allowances.py b/quantbit_3pl/ils_tms/allowances.py
+new file mode 100644
+index 0000000..77cb486
+--- /dev/null
++++ b/quantbit_3pl/ils_tms/allowances.py
+@@ -0,0 +1,40 @@
++"""Driver allowances of a trip: one place decides which Driver Allowance Rules apply, for the trip screen and for the settlement."""
++import frappe
++from frappe import _
++from frappe.utils import flt, getdate, nowdate
++
++from quantbit_3pl.ils_tms import assignments
++
++
++def allowance_rows(trip, planned=False):
++	"""One row per driver segment and matching rule. With `planned`, the planned distance stands in until the trip has an actual one."""
++	rules = frappe.get_all("Driver Allowance Rule", filters={"active": 1, "effective_from": ["<=", nowdate()]}, fields=["*"], order_by="name")
++	out = []
++	if not rules:
++		return out
++	for segment in assignments.segment_metrics(trip):
++		dtype = frappe.db.get_value("Driver", segment.driver, "tms_driver_type")
++		distance = flt(segment.distance) or (flt(trip.planned_distance) if planned else 0)
++		for r in rules:
++			if r.effective_to and getdate(r.effective_to) < getdate(nowdate()):
++				continue
++			if (r.company and r.company != trip.company) or (r.route and r.route != trip.route) or (r.vehicle_type and r.vehicle_type != trip.vehicle_type):
++				continue
++			if r.driver_type and r.driver_type != dtype:
++				continue
++			if flt(r.minimum_hours) and segment.hours < flt(r.minimum_hours):
++				continue
++			if flt(r.minimum_distance) and distance < flt(r.minimum_distance):
++				continue
++			qty = distance if "km" in (r.rate_basis or "").lower() else 1
++			out.append(frappe._dict(rule=r, driver=segment.driver, vehicle=segment.vehicle, quantity=qty, amount=flt(r.amount) * qty, currency=r.currency))
++	return out
++
++
++def show_on_trip(trip):
++	"""Fill the trip's Driver Allowance: what was recorded once settled, else what the rules give now."""
++	recorded = [e for e in trip.get("expenses") or [] if str(e.get("description") or "").startswith("Allowance:")]
++	rows = [(e.description[len("Allowance:"):].strip(), e.amount, e.currency) for e in recorded] or [(f"{r.rule.rule_name} ({r.driver})", r.amount, r.currency) for r in (allowance_rows(trip, planned=True) if trip.driver and trip.planned_start and trip.planned_end else [])]
++	base = frappe.get_cached_value("Company", trip.company, "default_currency") if trip.company else None
++	trip.driver_allowance = sum(flt(amount) for _n, amount, currency in rows if (currency or base) == base)
++	trip.driver_allowance_detail = "\n".join(f"{name}: {flt(amount, 3)} {currency or base or ''}" for name, amount, currency in rows) or _("No allowance rule applies.")
+diff --git a/quantbit_3pl/ils_tms/charges.py b/quantbit_3pl/ils_tms/charges.py
+index 7e9cb0f..a4e923d 100644
+--- a/quantbit_3pl/ils_tms/charges.py
++++ b/quantbit_3pl/ils_tms/charges.py
+@@ -6,13 +6,13 @@ from frappe.utils import flt, nowdate
+ def _entry(job, kind, source_doc, approval=False):
+ 	"""Open (Draft) Charge Entry to receive the line; a new one when the existing entry is already past Draft."""
+ 	if kind == "Revenue" and job.get("charge_entry"):
+-		status = frappe.db.get_value("Logistics Charge Entry", job.charge_entry, "status")
+-		if status == "Draft":
++		status, state = frappe.db.get_value("Logistics Charge Entry", job.charge_entry, ["status", "tms_workflow_state"]) or (None, None)
++		if status == "Draft" and (approval or state != "Pending Approval"):
+ 			return frappe.get_doc("Logistics Charge Entry", job.charge_entry)
+ 	tag = f"TMS {kind.lower()} lines for {job.name}"
+-	name = frappe.db.get_value("Logistics Charge Entry", {"logistics_job": job.logistics_job, "status": "Draft", "source_module": "TMS", "notes": tag}, "name")
+-	if name:
+-		return frappe.get_doc("Logistics Charge Entry", name)
++	for e in frappe.get_all("Logistics Charge Entry", filters={"logistics_job": job.logistics_job, "status": "Draft", "source_module": "TMS", "notes": tag}, fields=["name", "tms_workflow_state"], order_by="creation"):
++		if approval or e.tms_workflow_state != "Pending Approval":  # an automatic line must not get stuck behind someone else's approval
++			return frappe.get_doc("Logistics Charge Entry", e.name)
+ 	return frappe.get_doc({
+ 		"doctype": "Logistics Charge Entry", "logistics_job": job.logistics_job, "tms_logistics_sub_job": job.get("tms_logistics_sub_job"), "company": job.company, "status": "Draft",
+ 		"entry_date": nowdate(), "source_doctype": source_doc.doctype if source_doc else "Transport Job",
+diff --git a/quantbit_3pl/ils_tms/events/proof_of_delivery.py b/quantbit_3pl/ils_tms/events/proof_of_delivery.py
+index 6aa358c..da28e5a 100644
+--- a/quantbit_3pl/ils_tms/events/proof_of_delivery.py
++++ b/quantbit_3pl/ils_tms/events/proof_of_delivery.py
+@@ -3,7 +3,7 @@ import frappe
+ from frappe import _
+ from frappe.utils import cint, flt, now_datetime
+ 
+-from quantbit_3pl.ils_tms import gates, multi_stop
++from quantbit_3pl.ils_tms import gates, manual_job, multi_stop
+ from quantbit_3pl.ils_tms.common import job_of, new_id, status_event
+ from quantbit_3pl.ils_tms.events import transport_job
+ from quantbit_3pl.ils_tms.exceptions import delivery, execution, financial
+@@ -23,7 +23,7 @@ def validate(doc, method=None):
+ 	doc.tms_logistics_sub_job = doc.get("tms_logistics_sub_job") or job.tms_logistics_sub_job
+ 	if not doc.items:
+ 		share = multi_stop.job_share(doc.transport_job)  # S145: a split job expects only its own part
+-		for item in frappe.get_all("Transport Request Item", filters={"parent": job.transport_request}, fields=["request_line_id", "item", "item_description", "quantity", "number_of_packages", "uom"]):
++		for item in frappe.get_all("Transport Request Item", filters={"parent": job.transport_request}, fields=["request_line_id", "item", "item_description", "quantity", "number_of_packages", "uom"]) if job.transport_request else [manual_job.pod_line(doc.transport_job)]:
+ 			doc.append("items", {"transport_request_item_id": item.request_line_id, "item": item.item, "item_description": item.item_description,
+ 								 "expected_quantity": round(flt(item.quantity or item.number_of_packages) * share, 3),
+ 								 "delivered_quantity": round(flt(item.quantity or item.number_of_packages) * share, 3), "uom": item.uom})
+diff --git a/quantbit_3pl/ils_tms/events/transport_job.py b/quantbit_3pl/ils_tms/events/transport_job.py
+index a9a98aa..2387b7a 100644
+--- a/quantbit_3pl/ils_tms/events/transport_job.py
++++ b/quantbit_3pl/ils_tms/events/transport_job.py
+@@ -4,7 +4,7 @@ from frappe import _
+ from frappe.utils import cint, flt, now_datetime
+ 
+ from quantbit_3pl import ils_tms
+-from quantbit_3pl.ils_tms import charges, gates, rates
++from quantbit_3pl.ils_tms import charges, gates, manual_job, rates
+ from quantbit_3pl.ils_tms.common import make_issue, status_event
+ from quantbit_3pl.ils_tms.events.transport_request import job_context, resolve_job_sell
+ from quantbit_3pl.ils_tms.exceptions import financial, master_data, order_intake
+@@ -92,6 +92,7 @@ def validate(doc, method=None):
+ 			doc.set(field, doc.get(field) or req.get(field))
+ 		doc.tms_logistics_sub_job = doc.get("tms_logistics_sub_job") or req.get("tms_logistics_sub_job")
+ 		doc.billing_party = doc.billing_party or req.billing_party or doc.customer
++	manual_job.prepare(doc)
+ 	if doc.container_number:
+ 		master_data.s59_container_number(doc.container_number)
+ 	master_data.s55_blocked_party("Customer", doc.customer)
+@@ -147,7 +148,8 @@ def on_submit(doc, method=None):
+ 	entry.flags.ignore_permissions = True
+ 	entry.insert()
+ 	doc.db_set({"charge_entry": entry.name, "sell_currency": next(iter(results.values()))[0].currency, "estimated_sell_amount": sum(flt(c.total_amount) for c in entry.charges)})
+-	frappe.db.set_value("Transport Request", doc.transport_request, "operational_status", "Confirmed")
++	if doc.transport_request:
++		frappe.db.set_value("Transport Request", doc.transport_request, "operational_status", "Confirmed")
+ 	from quantbit_3pl.ils_tms.exceptions.rules.part_b import apply_job_charge_exceptions
+ 
+ 	doc.charge_entry = entry.name
+diff --git a/quantbit_3pl/ils_tms/events/transport_trip.py b/quantbit_3pl/ils_tms/events/transport_trip.py
+index a841e7a..9e6edc9 100644
+--- a/quantbit_3pl/ils_tms/events/transport_trip.py
++++ b/quantbit_3pl/ils_tms/events/transport_trip.py
+@@ -3,7 +3,7 @@ import frappe
+ from frappe import _
+ from frappe.utils import add_to_date, cint, flt, get_datetime, getdate, now_datetime, nowdate
+ 
+-from quantbit_3pl.ils_tms import assignments, charges, container, costing, gates, mileage, multi_stop, ownership_cost, per_trip, rates, utilization
++from quantbit_3pl.ils_tms import allowances, assignments, charges, container, costing, gates, mileage, multi_stop, ownership_cost, per_trip, rates, utilization
+ from quantbit_3pl.ils_tms.events.transport_request import job_context
+ from quantbit_3pl.ils_tms.common import job_of, make_issue, new_id, set_dimensions, status_event
+ from quantbit_3pl.ils_tms.exceptions import execution, financial, master_data, planning
+@@ -79,6 +79,7 @@ def _allocation_shares(doc):
+ def _totals(doc):
+ 	mileage.apply_trip_metrics(doc)
+ 	costing.apply_trip_costing(doc)
++	allowances.show_on_trip(doc)
+ 
+ 
+ def on_update(doc, method=None):
+@@ -210,7 +211,8 @@ def on_submit(doc, method=None):
+ 		frappe.db.set_value("Transport Job", a.transport_job, {"operational_status": "Dispatched", "trip_allocation_status": "Allocated"})
+ 		frappe.db.set_value("Transport Trip Allocation", a.name, "allocation_status", "Loaded")
+ 		request = frappe.db.get_value("Transport Job", a.transport_job, "transport_request")
+-		frappe.db.set_value("Transport Request", request, "operational_status", "In Progress")
++		if request:
++			frappe.db.set_value("Transport Request", request, "operational_status", "In Progress")
+ 		status_event(job_of(a.transport_job).get("logistics_job"), "DEPARTED", doc, key=f"DEP-{doc.name}-{a.transport_job}", location=doc.origin,
+ 					 notes=_("Dispatched on trip {0}").format(doc.name), customer_visible=1)
+ 
+@@ -222,6 +224,7 @@ def before_update_after_submit(doc, method=None):
+ 		assignments.stamp_expenses(doc)
+ 		mileage.apply_trip_metrics(doc)
+ 		costing.apply_trip_costing(doc)
++		allowances.show_on_trip(doc)
+ 
+ 
+ def on_update_after_submit(doc, method=None):
+diff --git a/quantbit_3pl/ils_tms/events/trip_settlement.py b/quantbit_3pl/ils_tms/events/trip_settlement.py
+index 4bdfe3b..8e02957 100644
+--- a/quantbit_3pl/ils_tms/events/trip_settlement.py
++++ b/quantbit_3pl/ils_tms/events/trip_settlement.py
+@@ -5,7 +5,7 @@ from frappe.utils import cint, flt, getdate, nowdate
+ 
+ from quantbit_3pl import ils_tms
+ from quantbit_3pl import ils_tms as _pkg  # noqa
+-from quantbit_3pl.ils_tms import assignments, charges, costing, gates
++from quantbit_3pl.ils_tms import allowances, assignments, charges, costing, gates
+ from quantbit_3pl.ils_tms.compat import hrms_installed
+ from quantbit_3pl.ils_tms.exceptions import financial
+ from quantbit_3pl.ils_tms.settings import hooks_enabled, setting
+@@ -142,24 +142,10 @@ def _allowance_lines(trip):
+ 	"""Apply the Driver Allowance Rules once, per driver segment (a trip with a swap pays each driver for the part they drove)."""
+ 	if any(e.get("description", "") and str(e.description).startswith("Allowance:") for e in trip.expenses):
+ 		return
+-	rules = frappe.get_all("Driver Allowance Rule", filters={"active": 1, "effective_from": ["<=", nowdate()]}, fields=["*"])
+-	for segment in assignments.segment_metrics(trip):
+-		dtype = frappe.db.get_value("Driver", segment.driver, "tms_driver_type")
+-		for r in rules:
+-			if r.effective_to and getdate(r.effective_to) < getdate(nowdate()):
+-				continue
+-			if (r.company and r.company != trip.company) or (r.route and r.route != trip.route) or (r.vehicle_type and r.vehicle_type != trip.vehicle_type):
+-				continue
+-			if r.driver_type and r.driver_type != dtype:
+-				continue
+-			if flt(r.minimum_hours) and segment.hours < flt(r.minimum_hours):
+-				continue
+-			if flt(r.minimum_distance) and flt(segment.distance) < flt(r.minimum_distance):
+-				continue
+-			qty = flt(segment.distance) if "km" in (r.rate_basis or "").lower() else 1
+-			trip.append("expenses", {"expense_item": r.expense_item, "expense_date": nowdate(), "paid_by": "Driver Cash", "description": f"Allowance: {r.rule_name} ({segment.driver})",
+-									 "driver": segment.driver, "vehicle": segment.vehicle, "currency": r.currency, "amount": flt(r.amount) * qty, "quantity": qty,
+-									 "line_approval": "Approved", "approved_by": frappe.session.user})
++	for a in allowances.allowance_rows(trip):
++		trip.append("expenses", {"expense_item": a.rule.expense_item, "expense_date": nowdate(), "paid_by": "Driver Cash", "description": f"Allowance: {a.rule.rule_name} ({a.driver})",
++								 "driver": a.driver, "vehicle": a.vehicle, "currency": a.currency, "amount": a.amount, "quantity": a.quantity,
++								 "line_approval": "Approved", "approved_by": frappe.session.user})
+ 	if trip.is_dirty() if hasattr(trip, "is_dirty") else True:
+ 		trip.flags.ignore_permissions = True
+ 		trip.flags.ignore_validate_update_after_submit = True
+diff --git a/quantbit_3pl/ils_tms/exceptions/planning.py b/quantbit_3pl/ils_tms/exceptions/planning.py
+index 65491b5..f395f56 100644
+--- a/quantbit_3pl/ils_tms/exceptions/planning.py
++++ b/quantbit_3pl/ils_tms/exceptions/planning.py
+@@ -259,7 +259,7 @@ def s20_market_hire_rate(trip):
+ 	from quantbit_3pl.ils_tms.exceptions.rules.spot_quote import create_spot_quote
+ 	from quantbit_3pl.ils_tms.rates import resolve
+ 	for j in trip_jobs(trip):
+-		req = frappe.get_doc("Transport Request", j.transport_request)
++		req = frappe._dict(name=j.transport_request)  # blank for a job entered by hand
+ 		jd = frappe.db.get_value("Transport Job", j.name, ["origin", "destination", "transport_mode", "segment", "tms_logistics_sub_job"], as_dict=True)
+ 		ctx = frappe._dict(origin=jd.origin, destination=jd.destination, route=trip.route, vehicle_type=trip.vehicle_type,
+ 						   weight=0, volume=0, distance=0, quantity=0, transport_mode=jd.transport_mode, segment=jd.segment)
+@@ -273,7 +273,7 @@ def s21_transit_permit(trip):
+ 	"""S21 · Critical · Gate — transit permit / e-Way Bill missing, or expiring before planned delivery. Blocks dispatch."""
+ 	for j in trip_jobs(trip):
+ 		req = frappe.db.get_value("Transport Request", j.transport_request, ["transit_permit_number", "transit_permit_valid_to", "route"], as_dict=True)
+-		if not req:
++		if not req:  # a job entered by hand has no request
+ 			continue
+ 		cross = req.route and frappe.db.get_value("Transport Route", req.route, "cross_border")
+ 		if (cross or req.transit_permit_number) and not req.transit_permit_number:
+diff --git a/quantbit_3pl/ils_tms/job_charges.py b/quantbit_3pl/ils_tms/job_charges.py
+new file mode 100644
+index 0000000..7ba692e
+--- /dev/null
++++ b/quantbit_3pl/ils_tms/job_charges.py
+@@ -0,0 +1,105 @@
++"""Add charges to a Transport Job by hand, without a contract (Job > Actions > Charges).
++
++Hand-entered revenue lines go to a Charge Entry of their own, tagged like the other TMS entries of the job, so billing finds them without special
++handling. A billing manager's lines are approved at once; anyone else's wait in Pending Approval (workflow "Logistics Charge Entry Approval")."""
++import frappe
++from frappe import _
++from frappe.utils import flt, nowdate
++
++from quantbit_3pl.ils_tms.common import new_id
++from quantbit_3pl.ils_tms.exceptions import financial
++from quantbit_3pl.ils_tms.settings import setting
++
++APPROVER = "Transport Billing Manager"
++EDITORS = ("Transport Planner", "Transport Operations Manager", "Transport Billing User", "TMS Administrator", "System Manager", APPROVER)
++KEY = "MANUAL-"
++
++
++def _job(name):
++	if not set(EDITORS) & set(frappe.get_roles()):
++		frappe.throw(_("You need one of these roles to add charges: {0}.").format(", ".join(EDITORS)), frappe.PermissionError)
++	job = frappe.get_doc("Transport Job", name)
++	job.check_permission("read")
++	if job.docstatus != 1 or job.operational_status == "Cancelled":
++		frappe.throw(_("Charges can be added to a submitted job that is not cancelled."))
++	return job
++
++
++def _currency(job):
++	return job.sell_currency or frappe.get_cached_value("Company", job.company, "default_currency")
++
++
++def _open_entry(job):
++	"""The hand-entered entry of the job that has not been released for billing yet."""
++	for name in sorted(financial.charge_entries_of(job)):
++		if frappe.db.get_value("Logistics Charge Entry", name, "status") == "Draft" and frappe.db.exists("Logistics Charge Line", {"parent": name, "source_line_key": ["like", f"{KEY}{job.name}-%"]}):
++			return name
++	return None
++
++
++@frappe.whitelist()
++def get_charges(job):
++	"""All revenue lines of the job; `editable` marks the hand-entered ones that can still be changed."""
++	job = _job(job)
++	open_entry, rows = _open_entry(job), []
++	for name in sorted(financial.charge_entries_of(job)):
++		status, state = frappe.db.get_value("Logistics Charge Entry", name, ["status", "tms_workflow_state"])
++		for r in frappe.get_all("Logistics Charge Line", filters={"parent": name, "charge_type": "Revenue"}, order_by="idx",
++				fields=["name", "charge_code", "quantity", "unit_rate", "total_amount", "currency", "charge_description", "tms_evidence_reference", "billing_status", "source_line_key"]):
++			manual = (r.source_line_key or "").startswith(KEY)
++			rows.append({**r, "line": r.name, "entry": name, "status": r.billing_status if r.billing_status != "Unbilled" else (state if state in ("Pending Approval", "Approved") else status),
++				"editable": bool(manual and name == open_entry and r.billing_status == "Unbilled")})
++	return {"currency": _currency(job), "charges": rows, "can_approve": APPROVER in frappe.get_roles()}
++
++
++@frappe.whitelist()
++def save_charges(job, rows):
++	"""Replace the open hand-entered lines of the job by `rows`; lines already released or billed are never touched."""
++	frappe.db.get_value("Transport Job", job, "name", for_update=True)
++	job = _job(job)
++	rows = frappe.parse_json(rows) if isinstance(rows, str) else rows
++	group = setting("charge_item_group", "Logistics Charges")
++	for i, r in enumerate(rows, 1):
++		if not r.get("charge_code") or flt(r.get("quantity")) <= 0 or flt(r.get("unit_rate")) <= 0:
++			frappe.throw(_("Charge {0}: choose the charge and enter a quantity and a rate above zero.").format(i))
++		if frappe.db.get_value("Item", r["charge_code"], "item_group") != group:
++			frappe.throw(_("Charge {0}: {1} is not in the item group {2}.").format(i, r["charge_code"], group))
++	name = _open_entry(job)
++	if not name and not rows:
++		return get_charges(job.name)
++	if name:
++		entry = frappe.get_doc("Logistics Charge Entry", name)
++	else:
++		entry = frappe.get_doc({"doctype": "Logistics Charge Entry", "logistics_job": job.logistics_job, "tms_logistics_sub_job": job.get("tms_logistics_sub_job"), "company": job.company,
++			"status": "Draft", "entry_date": nowdate(), "source_doctype": "Transport Job", "source_document": job.name, "source_module": "TMS", "segment": job.segment,
++			"notes": f"TMS revenue lines for {job.name}"})
++	old = {l.name: l for l in entry.charges if (l.source_line_key or "").startswith(KEY) and l.billing_status == "Unbilled"}
++	kept = set()
++	for r in rows:
++		values = {"charge_code": r["charge_code"], "quantity": flt(r["quantity"]), "unit_rate": flt(r["unit_rate"]), "total_amount": flt(flt(r["quantity"]) * flt(r["unit_rate"]), 3),
++			"charge_description": r.get("charge_description"), "tms_evidence_reference": r.get("tms_evidence_reference")}
++		line = old.get(r.get("line"))
++		if line:
++			line.update(values)
++			kept.add(line.name)
++		else:
++			entry.append("charges", {**values, "charge_type": "Revenue", "currency": _currency(job), "segment": job.segment, "billing_status": "Unbilled", "source_module": "TMS",
++				"source_doctype": "Transport Job", "source_document": job.name, "source_line_key": f"{KEY}{job.name}-{new_id()}", "tms_logistics_sub_job": job.get("tms_logistics_sub_job")})
++	for line in old.values():
++		if line.name not in kept:
++			line.billing_status = "Cancelled"  # never deleted, so the change stays visible
++	entry.flags.ignore_permissions = True
++	entry.save()
++	state = "Approved" if APPROVER in frappe.get_roles() else "Pending Approval"
++	entry.db_set("tms_workflow_state", state)
++	entry.add_comment("Info", _("Charges of job {0} saved by {1}: {2}.").format(job.name, frappe.session.user, _(state)))
++	_after_change(job, entry.name)
++	if state == "Approved":
++		financial.release_late_entry(entry.name, job.name)
++	return get_charges(job.name)
++
++
++def _after_change(job, entry):
++	names = financial.charge_entries_of(job)
++	total = sum(flt(x) for x in frappe.get_all("Logistics Charge Line", filters={"parent": ["in", list(names)], "charge_type": "Revenue", "billing_status": ["!=", "Cancelled"]}, pluck="total_amount"))
++	job.db_set({"charge_entry": job.charge_entry or entry, "sell_currency": _currency(job), "estimated_sell_amount": total})
+diff --git a/quantbit_3pl/ils_tms/manual_job.py b/quantbit_3pl/ils_tms/manual_job.py
+new file mode 100644
+index 0000000..955edde
+--- /dev/null
++++ b/quantbit_3pl/ils_tms/manual_job.py
+@@ -0,0 +1,61 @@
++"""Transport Jobs typed in directly, without a Transport Request, and the truck shown on every job."""
++import frappe
++from frappe import _
++
++from quantbit_3pl.ils_tms.settings import setting
++
++LIVE = ("Cancelled", "Interrupted")
++
++
++def prepare(job):
++	"""A new manual job gets what a request would have given it: the customer's defaults, a Logistics Job and a Sub Job."""
++	if job.transport_request or job.parent_transport_job or not job.is_new() or job.logistics_job:
++		return
++	if not setting("allow_job_without_transport_request"):
++		return  # the caller refuses it
++	missing = [job.meta.get_label(f) for f in ("customer", "company", "service_profile", "origin", "destination") if not job.get(f)]
++	if missing:
++		frappe.throw(_("A job without a Transport Request needs: {0}.").format(", ".join(_(m) for m in missing)))
++	from quantbit_3pl.logistics_core.job_dimensions import make_sub_job
++
++	c = frappe.db.get_value("Customer", job.customer, ["tms_billing_party", "tms_default_billing_profile", "tms_pod_required"], as_dict=True)
++	p = frappe.db.get_value("Transport Service Profile", job.service_profile, ["logistics_service_type", "transport_mode", "default_segment", "pod_required"], as_dict=True)
++	job.billing_party = job.billing_party or c.tms_billing_party or job.customer
++	job.transport_mode = job.transport_mode or p.transport_mode or setting("default_transport_mode")
++	job.segment = job.segment or p.default_segment
++	job.pod_required = job.pod_required or c.tms_pod_required or p.pod_required
++	job.number_of_vehicles = job.number_of_vehicles or 1
++	job.chargeable_weight = job.chargeable_weight or job.cargo_weight
++	service = p.logistics_service_type or setting("default_service_type")
++	lj = frappe.get_doc({"doctype": "Logistics Job", "job_type": "Domestic", "status": "Open", "company": job.company, "service_type": service, "customer": job.customer, "branch": job.branch,
++		"segment": job.segment, "origin": job.origin, "destination": job.destination, "transport_mode": job.transport_mode, "billing_profile": c.tms_default_billing_profile,
++		"services": [{"service_type": service, "segment": job.segment}]})
++	lj.insert(ignore_permissions=True)
++	job.logistics_job = lj.name
++	job.tms_logistics_sub_job = make_sub_job(lj.name, job.billing_party, job.company, job.segment, service, note="Transport Job without a request")
++
++
++def stops(job):
++	"""A manual job has one pickup and one drop: its own origin and destination."""
++	j = frappe.db.get_value("Transport Job", job, ["origin", "destination", "planned_pickup", "planned_delivery"], as_dict=True)
++	return [frappe._dict(stop_type="Pickup", location=j.origin, requested_from=j.planned_pickup), frappe._dict(stop_type="Delivery", location=j.destination, requested_from=j.planned_delivery)]
++
++
++def pod_line(job):
++	"""The whole load as one line, for the proof of delivery of a job that has no request items."""
++	j = frappe.db.get_value("Transport Job", job, ["number_of_packages", "cargo_weight", "notes"], as_dict=True)
++	return frappe._dict(request_line_id=job, item=None, item_description=(j.notes or "").split("\n")[0][:140] or _("Load of job {0}").format(job), quantity=j.number_of_packages or j.cargo_weight or 1,
++		number_of_packages=j.number_of_packages, uom=None)
++
++
++def show_truck(trip, method=None):
++	"""The job shows the trip, truck and driver that carry it now, also after a swap; a job taken off the trip loses them."""
++	jobs = {a.transport_job for a in trip.get("allocations") or [] if a.transport_job}
++	jobs |= set(frappe.get_all("Transport Job", filters={"current_trip": trip.name}, pluck="name"))
++	for job in jobs:
++		row = frappe.db.sql("""select t.name, t.vehicle, t.driver from `tabTransport Trip Allocation` a join `tabTransport Trip` t on t.name = a.parent
++			where a.transport_job = %s and t.docstatus < 2 and ifnull(t.trip_status, '') not in %s and t.name != %s order by t.creation desc limit 1""",
++			(job, LIVE, trip.name if method == "on_trash" else ""), as_dict=True)
++		new = {"current_trip": row[0].name, "current_vehicle": row[0].vehicle, "current_driver": row[0].driver} if row else dict.fromkeys(("current_trip", "current_vehicle", "current_driver"))
++		if frappe.db.get_value("Transport Job", job, list(new), as_dict=True) != new:
++			frappe.db.set_value("Transport Job", job, new, update_modified=False)
+diff --git a/quantbit_3pl/ils_tms/multi_stop.py b/quantbit_3pl/ils_tms/multi_stop.py
+index e809209..052f9b8 100644
+--- a/quantbit_3pl/ils_tms/multi_stop.py
++++ b/quantbit_3pl/ils_tms/multi_stop.py
+@@ -3,6 +3,7 @@ import frappe
+ from frappe import _
+ from frappe.utils import cint, flt
+ 
++from quantbit_3pl.ils_tms import manual_job
+ from quantbit_3pl.ils_tms.exceptions import stop as block
+ 
+ PICKUPS = ("Pickup", "Container Pickup")
+@@ -32,7 +33,7 @@ def build_stops(jobs) -> list[dict]:
+ 	for job in jobs:
+ 		request, vehicle_no = frappe.db.get_value("Transport Job", job, ["transport_request", "tms_split_sequence"])
+ 		rows = frappe.get_all("Transport Request Stop", filters={"parent": request, "parenttype": "Transport Request"},
+-			fields=["stop_type", "location", "requested_from", "requested_to", "address", "contact_person", "contact_phone", "vehicle_no"], order_by="sequence, idx")
++			fields=["stop_type", "location", "requested_from", "requested_to", "address", "contact_person", "contact_phone", "vehicle_no"], order_by="sequence, idx") if request else manual_job.stops(job)
+ 		rows = [r for r in rows if serves(r, vehicle_no)]
+ 		mine = []
+ 		for r in rows:
+@@ -161,7 +162,7 @@ def ordered_and_delivered(pod):
+ 	"""Per item line: what was ordered and what earlier PODs of the job already delivered."""
+ 	request = frappe.db.get_value("Transport Job", pod.transport_job, "transport_request")
+ 	ordered, share = {}, job_share(pod.transport_job)
+-	for r in frappe.get_all("Transport Request Item", filters={"parent": request}, fields=["request_line_id", "item", "quantity", "number_of_packages"]):
++	for r in frappe.get_all("Transport Request Item", filters={"parent": request}, fields=["request_line_id", "item", "quantity", "number_of_packages"]) if request else [manual_job.pod_line(pod.transport_job)]:
+ 		ordered[r.request_line_id or r.item] = round(flt(r.quantity or r.number_of_packages) * share, 3)
+ 	delivered = dict(frappe.db.sql("""select coalesce(i.transport_request_item_id, i.item), sum(i.delivered_quantity) from `tabPOD Item` i
+ 		join `tabProof of Delivery` p on p.name = i.parent
+@@ -193,7 +194,7 @@ def pod_defaults(job, trip=None):
+ 	ordered, delivered = ordered_and_delivered(pod)
+ 	request = frappe.db.get_value("Transport Job", job, "transport_request")
+ 	whole = len(left) <= 1 and not (trip and is_split_load(job))  # the last drop of an unsplit load takes what is still owed
+-	for r in frappe.get_all("Transport Request Item", filters={"parent": request}, fields=["request_line_id", "item", "item_description", "uom"]):
++	for r in frappe.get_all("Transport Request Item", filters={"parent": request}, fields=["request_line_id", "item", "item_description", "uom"]) if request else [manual_job.pod_line(job)]:
+ 		key = r.request_line_id or r.item
+ 		remaining = max(0, ordered.get(key, 0) - flt(delivered.get(key)))
+ 		out["items"].append({"transport_request_item_id": r.request_line_id, "item": r.item, "item_description": r.item_description, "uom": r.uom,
+diff --git a/quantbit_3pl/ils_tms/patches/phase2_transport_fixes.py b/quantbit_3pl/ils_tms/patches/phase2_transport_fixes.py
+new file mode 100644
+index 0000000..621cce6
+--- /dev/null
++++ b/quantbit_3pl/ils_tms/patches/phase2_transport_fixes.py
+@@ -0,0 +1,29 @@
++"""Phase 2: jobs may be entered by hand, and suppliers already used as transporters are marked as such for the filtered supplier lists."""
++import frappe
++
++
++def execute():
++	frappe.db.set_single_value("Transport Settings", "allow_job_without_transport_request", 1)
++	_let_billing_approve()
++	used = set()
++	for doctype, field in (("Transport Trip", "transporter"), ("Transport Job", "transporter"), ("Transport Request", "transporter_preference"), ("Vehicle", "tms_transporter"), ("Customer", "tms_preferred_transporter"), ("Driver", "transporter")):
++		if frappe.db.has_column(doctype, field):
++			used |= set(frappe.get_all(doctype, filters={field: ["is", "set"]}, pluck=field, distinct=True))
++	for supplier in used:
++		if frappe.db.exists("Supplier", supplier):
++			frappe.db.set_value("Supplier", supplier, "is_transporter", 1, update_modified=False)
++	for trip in frappe.get_all("Transport Trip", filters={"docstatus": ["<", 2]}, pluck="name", order_by="creation"):
++		from quantbit_3pl.ils_tms.manual_job import show_truck
++
++		show_truck(frappe.get_doc("Transport Trip", trip))
++
++
++def _let_billing_approve():
++	"""The workflow names the Transport Billing Manager as approver, but the role could not open a Charge Entry. The billing user may read it."""
++	from frappe.permissions import add_permission, update_permission_property
++
++	for role, rights in (("Transport Billing Manager", ("read", "write")), ("Transport Billing User", ("read",))):
++		if frappe.db.exists("Role", role) and not frappe.db.exists("Custom DocPerm", {"parent": "Logistics Charge Entry", "role": role, "permlevel": 0}):
++			add_permission("Logistics Charge Entry", role, 0)
++			for right in rights:
++				update_permission_property("Logistics Charge Entry", role, 0, right, 1)
+diff --git a/quantbit_3pl/ils_tms/tests/test_manual_job.py b/quantbit_3pl/ils_tms/tests/test_manual_job.py
+new file mode 100644
+index 0000000..b331087
+--- /dev/null
++++ b/quantbit_3pl/ils_tms/tests/test_manual_job.py
+@@ -0,0 +1,136 @@
++"""Phase 2: a job typed in by hand, three charges without a contract, a transporter's truck, proof of delivery and the bill."""
++from unittest.mock import patch
++
++import frappe
++from frappe.tests import IntegrationTestCase
++from frappe.utils import add_days, add_to_date, flt, now_datetime, nowdate
++
++from quantbit_3pl.ils_tms import billing, job_charges, manual_job, multi_stop
++from quantbit_3pl.ils_tms.exceptions import financial
++from quantbit_3pl.ils_tms.tests import world
++
++EXTRA_TEST_RECORD_DEPENDENCIES = []
++IGNORE_TEST_RECORD_DEPENDENCIES = []
++CODES = ("P2-LOADING", "P2-WAITING", "P2-FREIGHT")
++
++
++class TestManualJob(IntegrationTestCase):
++	def setUp(self):
++		self._commit = patch.object(frappe.db, "commit", lambda *a, **k: None)
++		self._commit.start()
++		self.w = world.build()
++		frappe.db.delete("Driver Allowance Rule")
++		frappe.db.set_value("Logistics Tariff", {"status": "Active"}, "status", "Draft")  # a general rate card would add its own freight line
++		self.w.customer = world.make("Customer", customer_name="Phase 2 Customer Without Contract", customer_type="Company", customer_group="Commercial", territory="India")
++		frappe.db.set_value("Supplier", self.w.carrier.name, "is_transporter", 1)
++		for code in CODES:
++			world.get_or_make("Item", code, item_code=code, item_name=code, item_group="Logistics Charges", stock_uom="Nos", is_stock_item=0, custom_ils_charge_category="Other")
++
++	def tearDown(self):
++		frappe.set_user("Administrator")
++		self._commit.stop()
++		frappe.db.rollback()
++		frappe.clear_cache()
++
++	def job(self, submit=True, **extra):
++		w = self.w
++		job = frappe.get_doc({"doctype": "Transport Job", "job_date": nowdate(), "customer": w.customer.name, "company": w.company, "service_profile": w.profile.name, "segment": w.segment.name,
++			"origin": w.origin.name, "destination": w.destination.name, "route": w.route.name, "vehicle_type": w.vtype.name, "transporter": w.carrier.name, "cargo_weight": 500, "number_of_packages": 10,
++			"planned_pickup": add_to_date(now_datetime(), hours=2), "planned_delivery": add_to_date(now_datetime(), hours=6), **extra}).insert()
++		if submit:
++			job.submit()
++		return job
++
++	def rows(self):
++		return [{"charge_code": c, "quantity": q, "unit_rate": r} for c, q, r in zip(CODES, (1, 2, 1), (10, 5.5, 100))]
++
++	def user(self, *roles):
++		email = f"p2-{frappe.generate_hash(length=6)}@example.com"
++		frappe.get_doc({"doctype": "User", "email": email, "first_name": "P2", "send_welcome_email": 0, "roles": [{"role": r} for r in roles]}).insert(ignore_permissions=True)
++		return email
++
++	def trip(self, job, **extra):
++		t = world.trip_doc(self.w, stops=[], **extra)
++		t.allocations[0].update({"transport_job": job.name, "customer": job.customer, "number_of_packages": 10})
++		for s in multi_stop.build_stops([job.name]):
++			t.append("stops", s)
++		return t.insert()
++
++	def test_number_has_the_month(self):
++		self.assertTrue(self.job(submit=False).name.startswith(f"TJOB-{nowdate()[:7]}-"))
++
++	def test_manual_job_gets_its_logistics_job(self):
++		job = self.job()
++		self.assertFalse(job.transport_request)
++		self.assertEqual(frappe.db.get_value("Logistics Sub Job", job.tms_logistics_sub_job, "logistics_job"), job.logistics_job)
++		self.assertEqual(job.billing_party, self.w.customer.name)
++
++	def test_missing_details_and_switch(self):
++		self.assertRaises(frappe.ValidationError, self.job, destination=None)
++		world.settings(allow_job_without_transport_request=0, default_service_type=self.w.service_type.name, default_transport_mode=self.w.mode.name)
++		self.assertRaises(frappe.ValidationError, self.job)
++
++	def test_charges_edit_and_total(self):
++		job = self.job()
++		planner = self.user("Transport Planner")
++		frappe.set_user(planner)
++		data = job_charges.save_charges(job.name, self.rows())
++		self.assertEqual([c["status"] for c in data["charges"]], ["Pending Approval"] * 3)
++		rows = [c for c in data["charges"] if c["editable"]]
++		self.assertEqual(len(rows), 3)
++		rows[0]["unit_rate"] = 20
++		data = job_charges.save_charges(job.name, rows[:2])
++		self.assertEqual(frappe.db.get_value("Transport Job", job.name, "estimated_sell_amount"), 31)
++		self.assertEqual([c["status"] for c in data["charges"]].count("Cancelled"), 1)
++		self.assertRaises(frappe.ValidationError, job_charges.save_charges, job.name, [{"charge_code": CODES[0], "quantity": 1, "unit_rate": 0}])
++		frappe.set_user(self.user("Stock User"))
++		self.assertRaises(frappe.PermissionError, job_charges.save_charges, job.name, self.rows())
++
++	def test_truck_shows_on_the_job_and_leaves_with_the_trip(self):
++		job = self.job()
++		trip = self.trip(job)
++		fields = ["current_trip", "current_vehicle", "current_driver"]
++		self.assertEqual(frappe.db.get_value("Transport Job", job.name, fields), (trip.name, trip.vehicle, trip.driver))
++		trip.delete()
++		self.assertEqual(frappe.db.get_value("Transport Job", job.name, fields), (None, None, None))
++
++	def test_allowance_on_the_trip(self):
++		item = frappe.db.get_value("Item", {"item_group": "Transport Expenses"}, "name") or world.make("Item", item_code="P2-ALLOW", item_name="P2-ALLOW", item_group="Transport Expenses", stock_uom="Nos", is_stock_item=0).name
++		currency = frappe.get_cached_value("Company", self.w.company, "default_currency")
++		basis = frappe.db.get_value("Logistics Rate Basis", "PER-TRUCK", "name") or frappe.db.get_value("Logistics Rate Basis", {}, "name")
++		for code, extra in (("P2-A", {}), ("P2-FAR", {"minimum_distance": 100000})):
++			world.make("Driver Allowance Rule", rule_code=code, rule_name=code, active=1, allowance_type="Trip Allowance", rate_basis=basis, expense_item=item, amount=7, currency=currency, effective_from=add_days(nowdate(), -1), **extra)
++		trip = self.trip(self.job())
++		self.assertEqual(trip.driver_allowance, 7)
++		self.assertIn("P2-A (", trip.driver_allowance_detail)
++
++	def test_manual_job_to_bill(self):
++		job = self.job()
++		self.assertFalse(job.customer_rate_contract)
++		frappe.set_user(self.user("Transport Planner"))
++		job_charges.save_charges(job.name, self.rows())
++		frappe.set_user("Administrator")
++		trip = self.trip(job)
++		self.assertTrue(frappe.db.exists("Transport Spot Quote", {"transport_job": job.name}), "a hired truck without a rate asks for a quote")
++		trip.submit()
++		self.assertFalse(frappe.db.exists("Singles", {"doctype": "Transport Request"}))
++		defaults = multi_stop.pod_defaults(job.name, trip.name)
++		self.assertEqual([i["expected_quantity"] for i in defaults["items"]], [10])
++		drop = next(s for s in trip.stops if s.stop_type == "Delivery")
++		pod = frappe.get_doc({"doctype": "Proof of Delivery", "transport_job": job.name, "trip": trip.name, "trip_stop_id": drop.trip_stop_id, "delivery_location": drop.location, "delivery_datetime": now_datetime(),
++			"delivery_status": "Delivered in Full", "captured_by": "Office", "received_by_name": "Receiver", "latitude": 18.5, "longitude": 73.8}).insert()
++		self.assertEqual([i.delivered_quantity for i in pod.items], [10])
++		pod.submit()
++		end = add_days(nowdate(), 62)
++		mine = lambda: [r for r in billing.collect_charges(job.customer, add_days(nowdate(), -40), end, job.company, job.sell_currency) if r["sub_job"] == job.tms_logistics_sub_job]
++		self.assertEqual(mine(), [], "nothing is billed before a billing manager approves")
++		frappe.set_user(self.user("Transport Billing Manager", "Transport Planner"))
++		entry = next(iter(financial.charge_entries_of(frappe.get_doc("Transport Job", job.name))))
++		from frappe.model.workflow import apply_workflow
++
++		apply_workflow(frappe.get_doc("Logistics Charge Entry", entry), "Approve")
++		frappe.set_user("Administrator")
++		job.reload()
++		self.assertEqual(sorted((r["charge_code"], flt(r["amount"])) for r in mine()), sorted(zip(CODES, (10.0, 11.0, 100.0))))
++		bill = frappe.get_doc({"doctype": "TMS Bill", "customer": job.customer, "company": job.company, "currency": job.sell_currency or frappe.get_cached_value("Company", job.company, "default_currency"), "period_from": add_days(nowdate(), -40), "period_to": end}).insert()
++		self.assertTrue(bill.name)
+diff --git a/quantbit_3pl/patches.txt b/quantbit_3pl/patches.txt
+index 2f7aa96..7d92f4e 100644
+--- a/quantbit_3pl/patches.txt
++++ b/quantbit_3pl/patches.txt
+@@ -50,3 +50,4 @@ quantbit_3pl.ils_tms.print_formats
+ quantbit_3pl.ils_tms.patches.cost_allocation_cost_center
+ quantbit_3pl.ils_tms.patches.asset_profitability_schema
+ quantbit_3pl.ils_tms.patches.ownership_cost_close_schema
++quantbit_3pl.ils_tms.patches.phase2_transport_fixes
+diff --git a/quantbit_3pl/public/js/tms.js b/quantbit_3pl/public/js/tms.js
+index 0d4dbe8..21f4c2b 100644
+--- a/quantbit_3pl/public/js/tms.js
++++ b/quantbit_3pl/public/js/tms.js
+@@ -16,6 +16,7 @@ tms.filters = {
+ 	segment: () => ({ filters: { active: 1, is_group: 0 } }),
+ 	customer: () => ({ filters: { disabled: 0, on_hold: 0 } }),
+ 	supplier: () => ({ filters: { disabled: 0, on_hold: 0 } }),
++	transporter: () => ({ filters: { disabled: 0, on_hold: 0, is_transporter: 1 } }),
+ 	zone: () => ({ filters: { active: 1, tms_is_route_zone: 1 } }),
+ 	tms_active: () => ({ filters: { tms_active: 1 } }),
+ 	vehicle_trip: () => ({ filters: { tms_active: 1, tms_current_status: "Available" } }),
+diff --git a/quantbit_3pl/public/js/tms_vehicle.js b/quantbit_3pl/public/js/tms_vehicle.js
+index 62571e9..9341f1b 100644
+--- a/quantbit_3pl/public/js/tms_vehicle.js
++++ b/quantbit_3pl/public/js/tms_vehicle.js
+@@ -1,7 +1,7 @@
+ frappe.ui.form.on("Vehicle", {
+ 	setup(frm) {
+ 		frm.set_query("tms_vehicle_type", () => ({ filters: { active: 1 } }));
+-		frm.set_query("tms_transporter", () => ({ filters: { disabled: 0, on_hold: 0 } }));
++		frm.set_query("tms_transporter", () => ({ filters: { disabled: 0, on_hold: 0, is_transporter: 1 } }));
+ 		frm.set_query("tms_telematics_provider", () => ({ filters: { active: 1 } }));
+ 		frm.set_query("tms_current_location", () => ({ filters: { active: 1 } }));
+ 		frm.set_query("tms_default_driver", () => ({ filters: { status: "Active" } }));
+diff --git a/quantbit_3pl/transport_management_system(tms)/doctype/transport_job/transport_job.js b/quantbit_3pl/transport_management_system(tms)/doctype/transport_job/transport_job.js
+index 714c2eb..0204efa 100644
+--- a/quantbit_3pl/transport_management_system(tms)/doctype/transport_job/transport_job.js
++++ b/quantbit_3pl/transport_management_system(tms)/doctype/transport_job/transport_job.js
+@@ -1,12 +1,12 @@
+ frappe.ui.form.on("Transport Job", {
+ 	setup(frm) {
+ 		tms.load_settings().then(() => {
+-			tms.apply(frm, {"customer": "customer", "billing_party": "customer", "segment": "segment", "service_profile": "active", "transport_mode": "active", "route": "active", "origin": "active", "destination": "active", "vehicle_type": "active", "transporter": "supplier", "container_type": "active", "dangerous_goods_classification": "active", "temperature_class": "active"}, {});
++			tms.apply(frm, {"customer": "customer", "billing_party": "customer", "segment": "segment", "service_profile": "active", "transport_mode": "active", "route": "active", "origin": "active", "destination": "active", "vehicle_type": "active", "transporter": "transporter", "container_type": "active", "dangerous_goods_classification": "active", "temperature_class": "active"}, {});
+ 		});
+ 	},
+ 
+ 	refresh(frm) {
+-		if (frm.is_new()) frm.set_intro(__("Jobs are created from a submitted Transport Request. Submitting a job creates its revenue Charge Entry."));
++		if (frm.is_new()) frm.set_intro(__("Jobs usually come from a submitted Transport Request. To enter one by hand, leave the request blank and fill the customer, service profile, origin and destination."));
+ 		if (frm.doc.docstatus === 0 && !frm.is_new()) {
+ 			frm.add_custom_button(__("Resolve Rate"), () => frappe.call({ method: "quantbit_3pl.ils_tms.api.resolve_rate", args: { transport_job: frm.doc.name } })
+ 				.then((r) => frappe.msgprint(r.message && r.message.length ? r.message.map((l) => `${l.charge_item}: ${l.currency} ${l.rate} (${l.contract})`).join("<br>") : __("No rate found."))));
+@@ -23,3 +23,43 @@ frappe.ui.form.on("Transport Job", {
+ 			__("Close Balance")), __("Actions"));
+ 	},
+ });
++
++// Charges entered by hand, with or without a contract. Lines already released or billed are shown but cannot be changed.
++frappe.ui.form.on("Transport Job", {
++	refresh(frm) {
++		const roles = ["Transport Planner", "Transport Operations Manager", "Transport Billing User", "Transport Billing Manager", "TMS Administrator", "System Manager"];
++		if (frm.doc.docstatus !== 1 || frm.doc.operational_status === "Cancelled" || !frappe.user.has_role(roles)) return;
++		frm.add_custom_button(__("Charges"), () => tms_job_charges(frm));
++	},
++});
++
++function tms_job_charges(frm) {
++	Promise.all([tms.load_settings(), frappe.xcall("quantbit_3pl.ils_tms.job_charges.get_charges", { job: frm.doc.name })]).then(([, data]) => {
++		const esc = frappe.utils.escape_html, fixed = data.charges.filter((c) => !c.editable);
++		const table = fixed.length ? `<table class="table table-bordered table-sm"><thead><tr><th>${__("Charge")}</th><th class="text-right">${__("Amount")}</th><th>${__("Status")}</th></tr></thead><tbody>${fixed.map((c) =>
++			`<tr><td>${esc(c.charge_code)}</td><td class="text-right">${format_currency(c.total_amount, c.currency)}</td><td>${esc(__(c.status || ""))}</td></tr>`).join("")}</tbody></table>` : `<p class="text-muted">${__("No other charges on this job.")}</p>`;
++		const d = new frappe.ui.Dialog({
++			title: __("Charges of {0}", [frm.doc.name]), size: "extra-large",
++			fields: [
++				{ fieldname: "rows", fieldtype: "Table", label: __("Charges entered by hand ({0})", [data.currency]), data: data.charges.filter((c) => c.editable), in_place_edit: false, fields: [
++					{ fieldname: "charge_code", label: __("Charge"), fieldtype: "Link", options: "Item", reqd: 1, in_list_view: 1, columns: 3, get_query: () => tms.filters.charge_item() },
++					{ fieldname: "charge_description", label: __("Description"), fieldtype: "Data", in_list_view: 1, columns: 3 },
++					{ fieldname: "quantity", label: __("Quantity"), fieldtype: "Float", reqd: 1, default: 1, in_list_view: 1, columns: 1 },
++					{ fieldname: "unit_rate", label: __("Rate"), fieldtype: "Float", reqd: 1, in_list_view: 1, columns: 2 },
++					{ fieldname: "tms_evidence_reference", label: __("Supporting Document"), fieldtype: "Attach" },
++				] },
++				{ fieldtype: "HTML", options: `<p class="text-muted">${data.can_approve ? __("Your charges are approved when you save.") : __("Your charges wait for approval by a Transport Billing Manager.")}</p>` },
++				{ fieldtype: "Section Break", label: __("Other charges of this job") }, { fieldtype: "HTML", options: table },
++			],
++			primary_action_label: __("Save Charges"),
++			primary_action(v) {
++				frappe.xcall("quantbit_3pl.ils_tms.job_charges.save_charges", { job: frm.doc.name, rows: v.rows || [] }).then(() => {
++					d.hide();
++					frappe.show_alert({ message: data.can_approve ? __("Charges saved and approved") : __("Charges sent for approval"), indicator: "green" });
++					frm.reload_doc();
++				});
++			},
++		});
++		d.show();
++	});
++}
+diff --git a/quantbit_3pl/transport_management_system(tms)/doctype/transport_job/transport_job.json b/quantbit_3pl/transport_management_system(tms)/doctype/transport_job/transport_job.json
+index 2ddb3cf..b558af5 100644
+--- a/quantbit_3pl/transport_management_system(tms)/doctype/transport_job/transport_job.json
++++ b/quantbit_3pl/transport_management_system(tms)/doctype/transport_job/transport_job.json
+@@ -4,7 +4,7 @@
+  "module": "Transport Management System(TMS)",
+  "engine": "InnoDB",
+  "creation": "2026-11-27 00:00:00.000000",
+- "modified": "2026-12-14 15:00:00.000000",
++ "modified": "2026-12-29 14:30:00.000000",
+  "owner": "Administrator",
+  "modified_by": "Administrator",
+  "field_order": [
+@@ -36,6 +36,14 @@
+   "planned_delivery",
+   "number_of_vehicles",
+   "transporter",
++  "layout_section_truck",
++  "current_trip",
++  "current_vehicle",
++  "current_driver",
++  "layout_column_truck_2",
++  "hired_truck_number",
++  "hired_driver_name",
++  "hired_driver_phone",
+   "layout_section_4",
+   "cargo_weight",
+   "cargo_volume",
+@@ -129,9 +137,9 @@
+    "label": "Transport Request",
+    "fieldtype": "Link",
+    "options": "Transport Request",
+-   "reqd": 1,
+    "bold": 1,
+-   "search_index": 1
++   "search_index": 1,
++   "description": "Leave blank to enter a job by hand. Then fill the customer, service profile, origin and destination."
+   },
+   {
+    "fieldname": "job_purpose",
+@@ -151,10 +159,10 @@
+    "label": "Logistics Job",
+    "fieldtype": "Link",
+    "options": "Logistics Job",
+-   "reqd": 1,
+    "fetch_from": "transport_request.logistics_job",
+    "fetch_if_empty": 1,
+-   "read_only": 1
++   "read_only": 1,
++   "description": "Created automatically for a job entered by hand."
+   },
+   {
+    "fieldname": "parent_transport_job",
+@@ -186,7 +194,6 @@
+    "label": "Billing Party",
+    "fieldtype": "Link",
+    "options": "Customer",
+-   "reqd": 1,
+    "fetch_from": "transport_request.billing_party",
+    "fetch_if_empty": 1,
+    "read_only": 1
+@@ -305,6 +312,66 @@
+    "options": "Supplier",
+    "allow_on_submit": 1
+   },
++  {
++   "fieldname": "layout_section_truck",
++   "fieldtype": "Section Break",
++   "label": "Truck"
++  },
++  {
++   "fieldname": "current_trip",
++   "fieldtype": "Link",
++   "label": "Trip",
++   "options": "Transport Trip",
++   "read_only": 1,
++   "no_copy": 1,
++   "allow_on_submit": 1
++  },
++  {
++   "fieldname": "current_vehicle",
++   "fieldtype": "Link",
++   "label": "Truck",
++   "options": "Vehicle",
++   "in_standard_filter": 1,
++   "read_only": 1,
++   "no_copy": 1,
++   "allow_on_submit": 1
++  },
++  {
++   "fieldname": "current_driver",
++   "fieldtype": "Link",
++   "label": "Driver",
++   "options": "Driver",
++   "read_only": 1,
++   "no_copy": 1,
++   "allow_on_submit": 1
++  },
++  {
++   "fieldname": "layout_column_truck_2",
++   "fieldtype": "Column Break"
++  },
++  {
++   "fieldname": "hired_truck_number",
++   "fieldtype": "Data",
++   "label": "Hired Truck Number",
++   "description": "For a truck hired from a transporter.",
++   "allow_on_submit": 1,
++   "no_copy": 1
++  },
++  {
++   "fieldname": "hired_driver_name",
++   "fieldtype": "Data",
++   "label": "Hired Driver Name",
++   "allow_on_submit": 1,
++   "no_copy": 1
++  },
++  {
++   "fieldname": "hired_driver_phone",
++   "fieldtype": "Data",
++   "options": "Phone",
++   "label": "Hired Driver Phone",
++   "allow_on_submit": 1,
++   "no_copy": 1
++  },
+   {
+    "fieldname": "layout_section_4",
+    "fieldtype": "Section Break",
+diff --git a/quantbit_3pl/transport_management_system(tms)/doctype/transport_request/transport_request.js b/quantbit_3pl/transport_management_system(tms)/doctype/transport_request/transport_request.js
+index 208e4fa..c2d0d68 100644
+--- a/quantbit_3pl/transport_management_system(tms)/doctype/transport_request/transport_request.js
++++ b/quantbit_3pl/transport_management_system(tms)/doctype/transport_request/transport_request.js
+@@ -1,7 +1,7 @@
+ frappe.ui.form.on("Transport Request", {
+ 	setup(frm) {
+ 		tms.load_settings().then(() => {
+-			tms.apply(frm, {"customer": "customer", "billing_party": "customer", "segment": "segment", "service_profile": "active", "transport_mode": "active", "route": "active", "transporter_preference": "supplier", "required_vehicle_type": "active", "cargo_class": "active", "commodity_group": "active", "dangerous_goods_classification": "active", "temperature_class": "active", "container_type": "active"}, {"items": {"package_uom": "package_uom", "dangerous_goods_classification": "active"}});
++			tms.apply(frm, {"customer": "customer", "billing_party": "customer", "segment": "segment", "service_profile": "active", "transport_mode": "active", "route": "active", "transporter_preference": "transporter", "required_vehicle_type": "active", "cargo_class": "active", "commodity_group": "active", "dangerous_goods_classification": "active", "temperature_class": "active", "container_type": "active"}, {"items": {"package_uom": "package_uom", "dangerous_goods_classification": "active"}});
+ 			tms.stop_location_query(frm, "stops");
+ 		});
+ 	},
+diff --git a/quantbit_3pl/transport_management_system(tms)/doctype/transport_spot_quote/transport_spot_quote.json b/quantbit_3pl/transport_management_system(tms)/doctype/transport_spot_quote/transport_spot_quote.json
+index 883b331..6513c7f 100644
+--- a/quantbit_3pl/transport_management_system(tms)/doctype/transport_spot_quote/transport_spot_quote.json
++++ b/quantbit_3pl/transport_management_system(tms)/doctype/transport_spot_quote/transport_spot_quote.json
+@@ -3,7 +3,7 @@
+  "autoname": "format:TSQ-{YYYY}-{MM}-{#####}", "engine": "InnoDB", "track_changes": 1,
+  "field_order": ["transport_request", "transport_job", "trip", "company", "route", "vehicle_type", "requested_at", "expires_at", "status", "quotes", "selection_section", "selected_supplier", "selected_rate", "currency", "selected_quote_line", "approval_reason", "converted_at"],
+  "fields": [
+-  {"fieldname": "transport_request", "label": "Transport Request", "fieldtype": "Link", "options": "Transport Request", "reqd": 1, "in_list_view": 1},
++  {"fieldname": "transport_request", "label": "Transport Request", "fieldtype": "Link", "options": "Transport Request", "in_list_view": 1},
+   {"fieldname": "transport_job", "label": "Transport Job", "fieldtype": "Link", "options": "Transport Job", "reqd": 1, "in_list_view": 1},
+   {"fieldname": "trip", "label": "Transport Trip", "fieldtype": "Link", "options": "Transport Trip"},
+   {"fieldname": "company", "label": "Company", "fieldtype": "Link", "options": "Company", "reqd": 1},
+diff --git a/quantbit_3pl/transport_management_system(tms)/doctype/transport_trip/transport_trip.js b/quantbit_3pl/transport_management_system(tms)/doctype/transport_trip/transport_trip.js
+index 5f69a0f..ee4703a 100644
+--- a/quantbit_3pl/transport_management_system(tms)/doctype/transport_trip/transport_trip.js
++++ b/quantbit_3pl/transport_management_system(tms)/doctype/transport_trip/transport_trip.js
+@@ -1,7 +1,7 @@
+ frappe.ui.form.on("Transport Trip", {
+ 	setup(frm) {
+ 		tms.load_settings().then(() => {
+-			tms.apply(frm, {"facility": "active", "segment": "segment", "route": "active", "transporter": "supplier", "vehicle": "vehicle_trip", "vehicle_type": "active", "trailer": "vehicle_trip", "driver": "driver_trip", "assistant_driver": "driver_trip", "origin": "active", "destination": "active"}, {"allocations": {"customer": "customer"}, "stops": {"exception_type": "active"}, "expenses": {"expense_item": "expense_item"}});
++			tms.apply(frm, {"facility": "active", "segment": "segment", "route": "active", "transporter": "transporter", "vehicle": "vehicle_trip", "vehicle_type": "active", "trailer": "vehicle_trip", "driver": "driver_trip", "assistant_driver": "driver_trip", "origin": "active", "destination": "active"}, {"allocations": {"customer": "customer"}, "stops": {"exception_type": "active"}, "expenses": {"expense_item": "expense_item"}});
+ 			tms.stop_location_query(frm, "stops");
+ 		});
+ 	},
+diff --git a/quantbit_3pl/transport_management_system(tms)/doctype/transport_trip/transport_trip.json b/quantbit_3pl/transport_management_system(tms)/doctype/transport_trip/transport_trip.json
+index 0f0c026..e14978b 100644
+--- a/quantbit_3pl/transport_management_system(tms)/doctype/transport_trip/transport_trip.json
++++ b/quantbit_3pl/transport_management_system(tms)/doctype/transport_trip/transport_trip.json
+@@ -4,7 +4,7 @@
+  "module": "Transport Management System(TMS)",
+  "engine": "InnoDB",
+  "creation": "2026-11-27 00:00:00.000000",
+- "modified": "2026-11-27 00:00:00.000000",
++ "modified": "2026-12-29 14:30:00.000000",
+  "owner": "Administrator",
+  "modified_by": "Administrator",
+  "field_order": [
+@@ -84,6 +84,8 @@
+   "layout_section_costing",
+   "estimated_trip_cost",
+   "actual_trip_cost",
++  "driver_allowance",
++  "driver_allowance_detail",
+   "layout_column_costing_2",
+   "cost_variance",
+   "cost_variance_percent",
+@@ -590,6 +592,22 @@
+    "allow_on_submit": 1,
+    "no_copy": 1
+   },
++  {
++   "fieldname": "driver_allowance",
++   "fieldtype": "Currency",
++   "label": "Driver Allowance",
++   "read_only": 1,
++   "no_copy": 1,
++   "allow_on_submit": 1
++  },
++  {
++   "fieldname": "driver_allowance_detail",
++   "fieldtype": "Small Text",
++   "label": "Allowance Detail",
++   "read_only": 1,
++   "no_copy": 1,
++   "allow_on_submit": 1
++  },
+   {
+    "fieldname": "layout_column_costing_2",
+    "fieldtype": "Column Break"

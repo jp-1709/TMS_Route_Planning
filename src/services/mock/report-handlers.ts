@@ -1,7 +1,7 @@
 import { round } from '@/domain/cbm'
 import { mean, onTimeRate, orderFlow, recordIncomplete } from '@/domain/report'
 import { isOverCapacity } from '@/domain/utilization'
-import { addDays } from '@/lib/time'
+import { addDays, minutesBetween } from '@/lib/time'
 import type { LatLng } from '@/domain/geo'
 import type { DayDoc, DayTripDoc, DistributionOrder, Trip, TripReportDoc } from '../types'
 import { now, type MockDb } from './db'
@@ -56,6 +56,7 @@ export const reportHandlers: Record<string, (db: MockDb, args: Args) => unknown>
     const vehicles = index(db.vehicles)
     const drivers = index(db.drivers)
     const customers = index(db.customers)
+    const warehouses = index(db.warehouses)
     const rows = db.trips
       .filter((x) => live(x) && x.movement_date >= String(from) && x.movement_date <= String(to) && any(vehicle, x.vehicle) && any(driver, x.driver) && (!customer || plans.get(x.plan)?.customer === customer))
       .flatMap((x): TripReportDoc[] => {
@@ -70,6 +71,9 @@ export const reportHandlers: Record<string, (db: MockDb, args: Args) => unknown>
           name, plan, movement_date, status, vehicle: x.vehicle, total_cbm, total_weight_kg, volume_utilization, weight_utilization, planned_start, planned_end, actual_start, actual_end, delay_reason, delay_note, start_odometer, end_odometer, actual_distance_km, planned_distance_km, override_reason, override_by,
           customer: owner, customer_name: customers.get(owner)?.customer_name ?? owner, locations: x.stops.map((s) => s.outlet_name), items: sum(list, (o) => o.items.length), jobs: list.length, qty: sum(list, (o) => o.total_qty),
           jobs_delivered: count('Completed'), jobs_partial: count('Partially Delivered'), jobs_failed: count('Failed'), stops: x.stops.length, stops_done: x.stops.filter((s) => s.outcome).length,
+          order_numbers: list.map((o) => o.name), references: list.flatMap((o) => o.reference_number || []), loading_started_at: x.loading_started_at, owner: x.owner, creation: x.creation,
+          unloading_minutes: sum(x.stops, (s) => (s.actual_arrival && s.actual_departure ? minutesBetween(s.actual_arrival, s.actual_departure) : 0)),
+          warehouse_name: warehouses.get(x.warehouse ?? plans.get(x.plan)?.warehouse ?? '')?.warehouse_name ?? x.warehouse ?? '',
           driver: x.driver, driver_name: d?.driver_name ?? x.driver, employee_id: d?.employee_id ?? '', vehicle_type: v?.vehicle_type ?? '', payload_kg: (v?.payload_t ?? 0) * 1000, capacity_cbm: v?.cbm ?? 0,
         }]
       })

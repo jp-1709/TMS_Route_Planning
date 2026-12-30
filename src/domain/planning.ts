@@ -54,6 +54,8 @@ export interface PlanRules {
   addressWindowEnd: string
   fixedMinutesPerStop: number
   variableMinutesPerUnit: number
+  /** Share of a truck above which a load needs a reason. Set by a server that also refuses any weight above the payload. */
+  signAbove?: number
 }
 export interface PlanContext {
   jobs: ReadonlyMap<string, Job>
@@ -210,8 +212,10 @@ export function evaluateRoute(ctx: PlanContext, truck: Truck, stops: readonly La
   const end = clock + (back / rules.averageSpeedKmh) * 60
   const volume = utilization(cbm, truck.cbm)
   const weight = utilization(kg, truck.kg)
-  if (utilizationBand(volume) === 'over') add('over', { code: 'volume', text: 'Over volume by {0} m³', params: [(cbm - truck.cbm).toFixed(3)] })
-  if (utilizationBand(weight) === 'over') add('over', { code: 'weight', text: 'Over payload by {0} kg', params: [(kg - truck.kg).toFixed(1)] })
+  const limit = rules.signAbove ?? 1
+  if (rules.signAbove && utilizationBand(weight) === 'over') add('block', { code: 'weight', text: '{0} kg more than {1} may carry', params: [(kg - truck.kg).toFixed(1), truck.id] })
+  else if (utilizationBand(weight / limit) === 'over') add('over', { code: 'weight', text: 'Over payload by {0} kg', params: [(kg - truck.kg * limit).toFixed(1)] })
+  if (utilizationBand(volume / limit) === 'over') add('over', { code: 'volume', text: 'Over volume by {0} m³', params: [(cbm - truck.cbm * limit).toFixed(3)] })
   if (end > shift.end) add('warn', { code: 'shift', text: 'Returns at {0}, after the shift ends at {1}', params: [clockText(end), clockText(shift.end)] })
   if (count > rules.maxJobsPerTrip) add('warn', { code: 'max_jobs', text: '{0} jobs, the limit is {1}', params: [count, rules.maxJobsPerTrip] })
   return { stops: out, km, start: shift.start, end, cbm, kg, qty, lines, jobs: count, volume, weight, issues }

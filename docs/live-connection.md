@@ -1,6 +1,6 @@
 # Live connection to ERPNext
 
-`VITE_API_MODE=live` runs the app on the records of `quantbit_3pl` and `quantbit_routing_optimization`. Nothing has to be installed on the server.
+`VITE_API_MODE=live` runs the app on the records of `quantbit_3pl` and `quantbit_routing_optimization`. The Excel import needs `quantbit_3pl` with `ils_tms/order_import.py` (phase 3).
 
 ## Run it
 
@@ -21,6 +21,8 @@ The app uses the rights of the signed-in user. Route plans need the role Route P
 | App | ERPNext |
 |---|---|
 | Order | Transport Job, submitted or cancelled. Drafts are not shown |
+| Warehouse status of an order | WMS Shipment Order the job's Transport Request was sent from |
+| Import history | Transport Order Import, Excel files only |
 | Outlet, warehouse | Logistics Location |
 | Trip | Transport Trip |
 | Plan | Route Plan Run |
@@ -28,8 +30,7 @@ The app uses the rights of the signed-in user. Route plans need the role Route P
 
 - Distances and times on a plan board are the app's own estimate, not the optimizer's.
 - A partly delivered stop shows no delivered quantity. ERPNext keeps it on the proof of delivery, which is not read.
-- ERPNext names plans itself, so the name typed in the plan wizard is not kept.
-- Brands and import history are empty: ERPNext has no matching records.
+- Brands are empty: ERPNext has no matching records.
 
 ## What can be saved
 
@@ -39,9 +40,13 @@ The app uses the rights of the signed-in user. Route plans need the role Route P
 | Outlet: name, city, coordinates, access times | Logistics Location |
 | Vehicle: capacity, default driver, telematics id | Vehicle |
 | Driver: name, phone, licence, shift | Driver |
-| Create a plan | new Route Plan Run |
+| Excel upload | `order_import.commit_orders`, 10 orders per request. Each reference becomes one submitted Transport Request and Transport Job, or nothing. A known reference is refused |
+| Create a plan | new Route Plan Run, with the plan name, the plan type and its rules |
 | Generate | `solve_plan` |
-| Move one job to another truck | `move_job`, which solves the plan again |
+| Move jobs, change the order of stops, take jobs off, lock a stop | `save_layout`, which checks load, temperature, permits and sharing and stores the new times |
+| Allow a load above the limit | `allow_overload`, with a reason, for the roles in Routing Settings |
+| Add or change a planning template | Route Plan Type |
 | Finalize | `accept_plan`, which creates draft Transport Trips |
+| Reopen or cancel a plan | `reopen_plan`, `cancel_plan`. The draft trips are cancelled. Refused once a trip has started |
 
-Everything else is refused with a message and changes nothing: new orders and masters, imports, cancelling, splitting or moving orders, loading, dispatch, stop results and closing of trips, reopening or cancelling a plan, the order of stops, taking a job off a trip, settings, templates and saved views. These need methods on the server.
+Everything else is refused with a message and changes nothing: single new orders and masters, cancelling, splitting or moving orders, loading, dispatch, stop results and closing of trips, settings, templates and saved views. These need methods on the server.

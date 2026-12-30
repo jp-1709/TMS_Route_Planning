@@ -247,6 +247,7 @@ function Done({ s }: { s: ImportState }) {
     <div className="mx-auto max-w-lg px-4 py-10 text-center">
       <span className={cn('mx-auto mb-3 grid size-12 place-items-center rounded-full border', s.created ? 'border-success text-success' : 'border-warning text-warning')}>{s.created ? <Check aria-hidden /> : <TriangleAlert aria-hidden />}</span>
       <h2 className="text-lg font-semibold" aria-live="polite">{tn('{0} order imported', '{0} orders imported', s.created)}</h2>
+      {s.waiting > 0 && <p className="mt-1">{tn('{0} order waits for approval in ERPNext and is not listed in Orders yet.', '{0} orders wait for approval in ERPNext and are not listed in Orders yet.', s.waiting)}</p>}
       {s.stopped && <p className="mt-1">{t('You stopped the import. What was saved stays saved.')}</p>}
       {left > 0 && <p className="mt-1 text-muted">{tn('{0} order was left out.', '{0} orders were left out.', left)}</p>}
       {s.failed.length > 0 && <ul className="mt-3 max-h-40 overflow-y-auto rounded-md border p-3 text-start text-sm">{s.failed.map((f) => <li key={f.name}><span className="font-mono">{f.name}</span>: {t(f.message)}</li>)}</ul>}

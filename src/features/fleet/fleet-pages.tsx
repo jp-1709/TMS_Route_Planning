@@ -99,7 +99,7 @@ export function VehiclesPage({ search }: { search: MasterSearch }) {
   return <MasterPage config={config} search={search} />
 }
 
-const v2 = (v: VehicleModel) => ({ status: v.status, audit_expiry: v.auditExpiry, approved_customers: v.approvedCustomers })
+const v2 = (v: VehicleModel) => ({ status: v.status, audit_expiry: v.auditExpiry, audit_optional: v.auditOptional, approved_customers: v.approvedCustomers })
 const d2 = (d: DriverModel) => ({ status: d.status, licence_expiry: d.licenceExpiry, approved_customers: d.approvedCustomers })
 
 export function DriversPage({ search }: { search: MasterSearch }) {

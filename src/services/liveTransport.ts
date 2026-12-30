@@ -1,20 +1,25 @@
 import { round } from '@/domain/cbm'
-import { BLOCKER_TEXT } from '@/domain/fleet'
 import { ApiError, ConflictError } from './errors'
 import { createLiveClient, type LiveClient } from './live/client'
-import { buildDb, cmPer, kgPer, RULES, type LiveDb } from './live/map'
+import { buildDb, cmPer, kgPer, RULE_TO_ERP, RULES, rulesToErp, type LiveDb } from './live/map'
 import { LiveStore } from './live/store'
 import { collection, query } from './mock/db'
 import { attention, find, handlers } from './mock/handlers'
 import { dayDoc } from './mock/report-handlers'
 import { DOCTYPE, type DocTypeName, type Transport } from './transport'
-import type { DistributionOrder, Driver, FrappeDoc, Item, LayoutDoc, Outlet, Plan, PlanBoardDoc, Session, Vehicle } from './types'
+import type { DistributionOrder, Driver, FrappeDoc, ImportBatch, Item, LayoutDoc, Outlet, Plan, PlanBoardDoc, PlanningTemplate, Session, TripDetailDoc, Vehicle } from './types'
 
 /** Methods that only read. Their rules are the same as in the demo, on other records. */
-const READS = new Set(['orders.tab_counts', 'orders.detail', 'planning.list', 'planning.fleet', 'planning.jobs', 'trips.list', 'trips.detail', 'reports.trips', 'imports.existing_references'])
+const READS = new Set(['orders.tab_counts', 'orders.detail', 'planning.list', 'planning.fleet', 'planning.jobs', 'trips.list', 'trips.detail', 'reports.trips'])
 const NO_PLAN: Plan = { ...RULES, name: '', plan_name: 'Not from a route plan', customer: '', warehouse: '', movement_date: '', status: 'Finalized', vehicles: [], drivers: [], orders: [], unassigned: [], trips: [] }
 const POLL_MS = 3_000
+/** ERPNext makes a request, a job and their ledger rows for every order, so a large block would run into its time limit. */
+const ORDERS_PER_REQUEST = 10
+const IMPORT = 'quantbit_3pl.ils_tms.order_import.'
+const ROUTING = 'quantbit_routing_optimization.api.'
 const SOLVE_LIMIT_MS = 10 * 60_000
+const TRIP = 'quantbit_3pl.ils_tms.trip_actions.'
+interface Proof { pod: string; waiting: string | null }
 
 type Args = Record<string, unknown>
 const refuse = (what: string) => new ApiError('validation', `${what} is not connected to ERPNext yet. Nothing was changed. Make this change in ERPNext.`)
@@ -48,20 +53,25 @@ export function createLiveTransport({ baseUrl = '', client = createLiveClient(ba
 
   // ---- Route plans ------------------------------------------------------------
   /** ERPNext lets a truck or driver run several trips a day and checks the hours itself, so another plan does not block them here. */
-  const boardOf = (db: LiveDb, name: unknown) => {
+  const boardOf = async (db: LiveDb, name: unknown) => {
     const plan = find(db.plans, String(name), 'Plan')
     const board = structuredClone(handlers['planning.board']!({ ...db, plans: [plan] }, { plan: plan.name })) as PlanBoardDoc
-    for (const [v, why] of Object.entries(board.blocked)) if (why === BLOCKER_TEXT.audit_missing) delete board.blocked[v]
+    const side = await client.get<{ manage: boolean; log: { at: string; by: string; text: string }[] }>(`${ROUTING}plan_side`, { name: plan.name })
+    board.can_override = side.manage
+    board.activity = [...side.log, ...board.activity]
     return board
   }
 
   /** The plan as it is now, refused when it is no longer the one the user was looking at. */
-  async function openPlan(name: unknown, modified: unknown) {
-    const db = await load(true)
-    const plan = find(db.plans, String(name), 'Plan')
+  async function latest(name: unknown, modified: unknown) {
+    const plan = find((await load(true)).plans, String(name), 'Plan')
     if (plan.modified !== modified) throw new ConflictError('Someone else changed this plan after you opened it.', plan as unknown as Record<string, unknown>)
+    return plan
+  }
+  async function openPlan(name: unknown, modified: unknown) {
+    const plan = await latest(name, modified)
     if (plan.status !== 'Draft') throw new ApiError('validation', `Plan ${plan.plan_name} is ${plan.status} and is locked.`)
-    return { db, plan }
+    return plan
   }
 
   async function createPlan(input: Plan): Promise<{ name: string }> {
@@ -69,11 +79,14 @@ export function createLiveTransport({ baseUrl = '', client = createLiveClient(ba
     const orders = input.orders.map((id) => find(db.orders, id, 'Order'))
     const gone = orders.find((o) => o.status !== 'Pending' || (o.plan && db.plans.find((p) => p.name === o.plan)?.status === 'Draft'))
     if (gone) throw new ApiError('validation', `Order ${gone.name} was changed or planned in the meantime. Choose the jobs again.`)
+    const title = input.plan_name.trim()
+    if (db.plans.some((p) => p.plan_name === title && p.status !== 'Cancelled')) throw new ApiError('validation', 'Another plan has this name.', { plan_name: 'Another plan has this name.' })
+    const type = store.table('Route Plan Type').get(input.template ?? '')
     const company = String(store.table('Transport Job').get(orders[0]?.name ?? '')?.company ?? '')
     const plan_start = `${input.movement_date} ${input.driver_shift_start.slice(0, 5)}:00`
     const home = db.warehouses.find((w) => w.name === input.warehouse)
     // ERPNext works out each row itself: places, windows, the load that is still open and whether it may share a truck.
-    const jobs = await Promise.all(orders.map((o) => client.get<object>('quantbit_routing_optimization.api.job_details', { job: o.name, plan_start, company })))
+    const jobs = await Promise.all(orders.map((o) => client.get<object>(`${ROUTING}job_details`, { job: o.name, plan_start, company })))
     const vehicles = input.vehicles.map((id, i) => {
       const v = find(db.vehicles, id, 'Vehicle')
       return {
@@ -81,13 +94,13 @@ export function createLiveTransport({ baseUrl = '', client = createLiveClient(ba
         start_location: home?.name, start_lat: home?.latitude, start_lng: home?.longitude,
       }
     })
-    const doc = await client.insert<{ name: string }>('Route Plan Run', { plan_date: input.movement_date, company, adapter: 'TMS', plan_start, depot_location: home?.name, jobs, vehicles })
+    const doc = await client.insert<{ name: string }>('Route Plan Run', { plan_date: input.movement_date, company, adapter: 'TMS', plan_start, depot_location: home?.name, plan_name: title, ...rulesToErp(input), ...(type && { plan_type: type.name, return_to_start: type.return_to_start, check_permits: type.check_permits }), jobs, vehicles })
     await load(true)
     return { name: doc.name }
   }
 
   async function solve(name: string, signal?: AbortSignal) {
-    const { queued } = await client.post<{ queued: number }>('quantbit_routing_optimization.api.solve_plan', { name }, signal)
+    const { queued } = await client.post<{ queued: number }>(`${ROUTING}solve_plan`, { name }, signal)
     const end = Date.now() + SOLVE_LIMIT_MS
     let db = await load(true)
     // Large plans are solved by a background job.
@@ -101,35 +114,95 @@ export function createLiveTransport({ baseUrl = '', client = createLiveClient(ba
     return boardOf(db, name)
   }
 
-  /** ERPNext decides the stop order. What a planner can decide is the truck of a job, and then the plan is solved again. */
-  async function savePlan(plan: Plan, db: LiveDb, layout: LayoutDoc) {
-    const truckOf = (trips: { vehicle: string; stops: { orders: string[] }[] }[]) => new Map(trips.flatMap((x) => x.stops.flatMap((s) => s.orders.map((o) => [o, x.vehicle] as const))))
-    const before = truckOf(db.trips.filter((x) => plan.trips.includes(x.name)))
-    const after = truckOf(layout.trips)
-    const moved = [...after].filter(([job, truck]) => before.get(job) !== truck)
-    if ([...before.keys()].some((job) => !after.has(job))) throw refuse('Taking a job off a trip')
-    if (!moved.length) throw refuse('Changing the order of stops')
-    if (moved.length > 1) throw refuse('Moving several jobs at once')
-    const [job, vehicle] = moved[0]!
-    await client.post('quantbit_routing_optimization.api.move_job', { name: plan.name, job, vehicle })
+  /** The planner's own layout. ERPNext checks load, temperature, permits and sharing again and works out the times. */
+  async function savePlan(plan: Plan, layout: LayoutDoc) {
+    const trips = layout.trips.map((x) => ({ vehicle: x.vehicle, stops: x.stops.map((s) => ({ orders: s.orders, locked: s.locked ? 1 : 0 })) }))
+    await client.post(`${ROUTING}save_layout`, { name: plan.name, trips, modified: plan.modified })
     return boardOf(await load(true), plan.name)
   }
 
+  /** A step that needs a reason. ERPNext checks the role and keeps the reason in the history of the plan. */
+  async function withReason(method: string, name: unknown, modified: unknown, args: object) {
+    const plan = await latest(name, modified)
+    await client.post(ROUTING + method, { name: plan.name, modified, ...args })
+    return boardOf(await load(true), plan.name)
+  }
+
+  /** The trip as ERPNext has it now. */
+  async function tripNow(name: unknown) {
+    const db = await load(true)
+    return structuredClone(handlers['trips.detail']!({ ...db, plans: [...db.plans, NO_PLAN] }, { trip: name })) as TripDetailDoc
+  }
+  /** One step of a running trip. ERPNext applies the dispatch gates, proofs of delivery and billing rules. */
+  async function step(method: string, { trip, ...args }: Args) {
+    const done = await client.post<{ proofs?: Proof[]; approved?: boolean }>(TRIP + method, { trip, ...args })
+    const detail = await tripNow(trip)
+    const notes = (done.proofs ?? []).filter((p) => p.waiting).map((p) => `${p.pod}: ${p.waiting}`)
+    if (done.approved === false) notes.push('The change waits for approval in ERPNext.')
+    return notes.length ? { ...detail, notes } : detail
+  }
+
+  /** Sends the orders in small blocks. What was saved before a failure is reported as saved. */
+  async function importOrders({ upload, filename, orders }: Args) {
+    const list = orders as { reference_number: string }[]
+    const done = { created: [] as string[], failed: [] as { name: string; message: string }[], waiting: [] as string[] }
+    for (let i = 0; i < list.length; i += ORDERS_PER_REQUEST) {
+      try {
+        const r = await client.post<typeof done>(`${IMPORT}commit_orders`, { upload, filename, orders: list.slice(i, i + ORDERS_PER_REQUEST) })
+        done.created.push(...r.created)
+        done.failed.push(...r.failed)
+        done.waiting.push(...(r.waiting ?? []))
+      } catch (e) {
+        if (!done.created.length) throw e
+        const message = `Not confirmed by ERPNext. Upload the file again to finish. ${e instanceof Error ? e.message : ''}`.trim()
+        done.failed.push(...list.slice(i).map((o) => ({ name: o.reference_number, message })))
+        break
+      }
+    }
+    if (done.created.length) await load(true)
+    return done
+  }
+
+  /** The files uploaded so far. Accounts without access to them see none. */
+  async function uploads(limit: number): Promise<ImportBatch[]> {
+    const rows = await client.get<(FrappeDoc & { file_name: string; received_at: string; order_count: number; line_count: number })[]>(`${IMPORT}recent`, { limit }).catch((e: unknown) => {
+      if (e instanceof ApiError && e.kind === 'permission') return []
+      throw e
+    })
+    return rows.map(({ file_name, ...r }) => ({ ...r, received_at: r.received_at.slice(0, 19), source_ref: file_name || r.name, source: 'Excel', status: 'Accepted' }))
+  }
+
   const writes: Record<string, (args: Args, signal?: AbortSignal) => Promise<unknown>> = {
+    'imports.existing_references': ({ references }) => client.post<string[]>(`${IMPORT}existing_references`, { references }),
+    'imports.commit_orders': importOrders,
     'planning.create': ({ plan }) => createPlan(plan as Plan),
     'planning.generate': async ({ plan, modified }, signal) => {
       await openPlan(plan, modified)
       return solve(String(plan), signal)
     },
     'planning.save': async ({ plan: name, modified, layout }) => {
-      const { db, plan } = await openPlan(name, modified)
-      return savePlan(plan, db, layout as LayoutDoc)
+      return savePlan(await openPlan(name, modified), layout as LayoutDoc)
     },
     'planning.finalize': async ({ plan, modified }) => {
       await openPlan(plan, modified)
-      await client.post('quantbit_routing_optimization.api.accept_plan', { name: String(plan) })
+      await client.post(`${ROUTING}accept_plan`, { name: String(plan), modified })
       return boardOf(await load(true), plan)
     },
+    'planning.override': async ({ plan, modified, vehicle, reason }) => {
+      await openPlan(plan, modified)
+      return withReason('allow_overload', plan, modified, { vehicle, reason })
+    },
+    'planning.reopen': ({ plan, modified, reason }) => withReason('reopen_plan', plan, modified, { reason }),
+    'planning.cancel': ({ plan, modified, reason }) => withReason('cancel_plan', plan, modified, { reason }),
+    'trips.start_loading': (args) => step('start_loading', args),
+    'trips.stop_loading': (args) => step('stop_loading', args),
+    'trips.check': (args) => client.post(`${TRIP}check`, { trip: args.trip, keys: args.keys, on: args.on ? 1 : 0 }),
+    'trips.dispatch': (args) => step('dispatch', args),
+    'trips.record_stop': (args) => step('record_stop', args),
+    'trips.close': (args) => step('close', args),
+    'trips.cancel': (args) => step('cancel', args),
+    'trips.change': ({ trip, ...args }) => client.post('quantbit_3pl.ils_tms.trip_changes.request_change', { trip, ...args }),
+    'trips.track': ({ trip }) => client.post('quantbit_3pl.ils_tms.tracking.track', { trip }),
   }
 
   // ---- Records ----------------------------------------------------------------
@@ -145,6 +218,7 @@ export function createLiveTransport({ baseUrl = '', client = createLiveClient(ba
         weight_kg: (v, n) => ({ weight_per_unit: v == null ? 0 : Number(v) / kgPer(store.table('Item').get(n)?.weight_uom), weight_uom: store.table('Item').get(n)?.weight_uom || 'Kg' }),
       },
     },
+    [DOCTYPE.template]: { doctype: 'Route Plan Type', fields: { ...RULE_TO_ERP, customer: (v) => ({ customer: v }), warehouse: (v) => ({ warehouse: v }) } },
     [DOCTYPE.outlet]: {
       doctype: 'Logistics Location',
       fields: {
@@ -172,6 +246,7 @@ export function createLiveTransport({ baseUrl = '', client = createLiveClient(ba
     const target = editable[doctype]
     if (!target) throw refuse(`Changing a ${doctype}`)
     const old = find(collection(await load(), doctype), name, doctype) as unknown as Record<string, unknown>
+    if (doctype === DOCTYPE.template && !store.table('Route Plan Type').has(name)) throw new ApiError('validation', `${name} has no plan type in ERPNext yet. Add a new template for this customer.`)
     // Forms send every field. Only real changes go to the server.
     const changed = Object.entries(patch).filter(([k, v]) => !same(v, old[k]) && !(doctype === DOCTYPE.vehicle && k === 'cbm' && !v))
     const fixed = changed.filter(([k]) => !target.fields[k])
@@ -188,8 +263,21 @@ export function createLiveTransport({ baseUrl = '', client = createLiveClient(ba
     return find(collection(await load(!!changed.length), doctype), name, doctype) as Item | Outlet | Vehicle | Driver
   }
 
+  /** A new template becomes a plan type. Everything else is created in ERPNext. */
+  async function insert(doctype: DocTypeName, doc: object): Promise<FrappeDoc> {
+    if (doctype !== DOCTYPE.template) throw refuse(doctype === DOCTYPE.savedView ? 'Saving a view' : `Creating a new ${doctype}`)
+    const p = doc as PlanningTemplate
+    if (p.order_type === 'Pickup') throw new ApiError('validation', 'Pickup plans are not supported in ERPNext yet.', { order_type: 'Choose Delivery.' })
+    const { name } = await client.insert<{ name: string }>('Route Plan Type', { plan_type_name: p.template_name, customer: p.customer, warehouse: p.warehouse, return_to_start: 1, ...rulesToErp(p) })
+    return find((await load(true)).templates, name, doctype)
+  }
+
   return {
     async list(doctype, params) {
+      if (doctype === DOCTYPE.importBatch) {
+        const rows = await uploads(params?.page_length ?? 50)
+        return { rows, total: rows.length }
+      }
       const page = query(collection(await load(), doctype), doctype, params)
       if (doctype !== DOCTYPE.order) return page
       return { ...page, rows: page.rows.map((r) => {
@@ -198,7 +286,7 @@ export function createLiveTransport({ baseUrl = '', client = createLiveClient(ba
       }) }
     },
     get: async (doctype, name) => find(collection(await load(), doctype), name, doctype),
-    insert: (doctype) => Promise.reject(refuse(doctype === DOCTYPE.savedView ? 'Saving a view' : `Creating a new ${doctype}`)),
+    insert,
     update,
     async call(method, args, opts) {
       if (method === 'workspace.session') return session()

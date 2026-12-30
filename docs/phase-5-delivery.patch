@@ -1,0 +1,874 @@
+diff --git a/quantbit_3pl/ils_tms/trip_actions.py b/quantbit_3pl/ils_tms/trip_actions.py
+new file mode 100644
+index 0000000..6a57159
+--- /dev/null
++++ b/quantbit_3pl/ils_tms/trip_actions.py
+@@ -0,0 +1,362 @@
++"""The steps of a running trip, for the planning app and the driver page.
++
++Every step goes through the ordinary documents, so the dispatch gates, events, billing release and warehouse updates of
++Transport Trip and Proof of Delivery apply unchanged. A correction after a result was recorded is a Transport Trip Change."""
++import json
++
++import frappe
++from frappe import _
++from frappe.utils import cint, flt, get_datetime, now_datetime, time_diff_in_seconds
++
++from quantbit_3pl.ils_tms.settings import setting
++
++DROPS = ("Delivery", "Container Drop", "Empty Return")
++DONE = ("Completed", "Failed", "Skipped")
++APPROVERS = ("Transport Operations Manager", "TMS Administrator", "System Manager")
++ALLOCATION = {"Delivered in Full": "Delivered", "Partially Delivered": "Partially Delivered", "Failed": "Failed"}
++
++
++def _open(trip, modified=None):
++	doc = frappe.get_doc("Transport Trip", trip, for_update=True)
++	doc.check_permission("write")
++	if modified and get_datetime(doc.modified) != get_datetime(modified):
++		frappe.throw(_("Someone else changed this trip after you opened it. Reload the trip."), frappe.TimestampMismatchError)
++	return doc
++
++
++def state(doc) -> str:
++	"""The status as the app shows it. A trip stays Dispatched until it was closed with its end reading."""
++	if doc.docstatus == 2 or doc.trip_status == "Cancelled":
++		return "Cancelled"
++	if doc.docstatus == 0:
++		return "Loading" if doc.get("tms_loading_started_at") else "Planned"
++	if doc.get("tms_app_closed_at") or (doc.trip_status in ("Completed", "Closed") and not doc.get("tms_app_dispatched_at")):
++		return "Completed"
++	return "Dispatched"
++
++
++def _expect(doc, *states):
++	if state(doc) not in states:
++		frappe.throw(_("Trip {0} is {1}. This step is not possible now.").format(doc.name, state(doc)))
++
++
++def _log(doc, text):
++	doc.add_comment("Info", text)
++
++
++def _result(doc, **more):
++	now = frappe.db.get_value("Transport Trip", doc.name, ["modified"])
++	return {"name": doc.name, "status": state(frappe.get_doc("Transport Trip", doc.name)), "modified": str(now), **more}
++
++
++@frappe.whitelist(methods=["POST"])
++def start_loading(trip, modified=None):
++	doc = _open(trip, modified)
++	_expect(doc, "Planned")
++	doc.db_set("tms_loading_started_at", now_datetime(), notify=True)
++	_log(doc, _("Loading started"))
++	return _result(doc)
++
++
++@frappe.whitelist(methods=["POST"])
++def stop_loading(trip, modified=None):
++	doc = _open(trip, modified)
++	_expect(doc, "Loading")
++	doc.db_set({"tms_loading_started_at": None, "tms_loaded_lines": None}, notify=True)
++	_log(doc, _("Loading stopped, check marks cleared"))
++	return _result(doc)
++
++
++@frappe.whitelist(methods=["POST"])
++def check(trip, keys, on):
++	"""Several people may check one truck, so this sends single marks and needs no `modified`."""
++	doc = _open(trip)
++	_expect(doc, "Loading")
++	marks, sent = set(json.loads(doc.get("tms_loaded_lines") or "[]")), set(frappe.parse_json(keys))
++	marks = marks | sent if cint(on) else marks - sent
++	doc.db_set("tms_loaded_lines", json.dumps(sorted(marks)), update_modified=False)
++	return {"loaded": sorted(marks)}
++
++
++@frappe.whitelist(methods=["POST"])
++def dispatch(trip, actual_start, start_odometer=None, modified=None, unchecked=0):
++	doc = _open(trip, modified)
++	_expect(doc, "Loading")
++	if start_odometer in (None, "") or flt(start_odometer) < 0:
++		frappe.throw(_("The start odometer is required."))
++	running = frappe.db.get_value("Transport Trip", {"vehicle": doc.vehicle, "docstatus": 1, "name": ["!=", doc.name],
++		"trip_status": ["in", ("Dispatched", "In Transit", "Interrupted")]}, "name")
++	if running:
++		frappe.throw(_("{0} is still on trip {1}. Close that trip first.").format(doc.vehicle, running))
++	start = get_datetime(actual_start)
++	doc.odometer_start, doc.actual_start, doc.tms_app_dispatched_at = flt(start_odometer), start, now_datetime()
++	doc.submit()  # dispatch gates: documents, maintenance, inspection, capacity, temperature, driver hours
++	# The truck leaves the warehouse now, so its pickups are done.
++	doc.reload()
++	pickups = [s for s in doc.stops if s.stop_type == "Pickup" and s.stop_status not in DONE]
++	for stop in pickups:
++		stop.actual_arrival = stop.actual_departure = start
++		stop.stop_status, stop.arrival_source = "Completed", "Manual"
++	if pickups:
++		doc.save()
++	text = _("Dispatched at {0} km").format(cint(start_odometer))
++	if cint(unchecked):
++		text = _("Dispatched at {0} km with {1} load lines unchecked").format(cint(start_odometer), cint(unchecked))
++	_log(doc, text)
++	return _result(doc)
++
++
++def _job_lines(job):
++	"""The cargo lines of a job, in the order the app lists them."""
++	request = frappe.db.get_value("Transport Job", job, "transport_request")
++	if request:
++		return frappe.get_all("Transport Request Item", filters={"parent": request}, order_by="idx",
++			fields=["request_line_id", "item", "item_description", "quantity", "number_of_packages", "uom"])
++	from quantbit_3pl.ils_tms import manual_job
++
++	return [manual_job.pod_line(job)]
++
++
++def _pod(doc, stop, job, short, values, source):
++	"""Proof of Delivery of one job at this stop. It is verified at once when the person may do that and no rule objects."""
++	from quantbit_3pl.ils_tms import multi_stop
++
++	share = multi_stop.job_share(job)
++	items, ordered, delivered = [], 0.0, 0.0
++	for n, line in enumerate(_job_lines(job)):
++		expected = round(flt(line.quantity or line.number_of_packages) * share, 3)
++		got = flt(short.get((job, n), expected))
++		if not 0 <= got <= expected:
++			frappe.throw(_("A delivered quantity is below 0 or above what was ordered."))
++		ordered, delivered = ordered + expected, delivered + got
++		items.append({"transport_request_item_id": line.request_line_id or line.item, "item": line.item, "item_description": line.item_description,
++			"uom": line.uom, "expected_quantity": expected, "delivered_quantity": got, "exception_type": "POD_SHORT" if got < expected else None})
++	status = "Delivered in Full" if delivered >= ordered else "Partially Delivered" if delivered > 0 else "Failed"
++	note = (values.get("note") or "").strip()
++	if status != "Delivered in Full" and not note:
++		frappe.throw(_("Write down why not everything was delivered."))
++	pod = frappe.get_doc({"doctype": "Proof of Delivery", "transport_job": job, "trip": doc.name, "trip_stop_id": stop.trip_stop_id,
++		"delivery_location": stop.location, "delivery_datetime": values["actual_arrival"], "delivery_status": status, "captured_by": source,
++		"received_by_name": values.get("received_by"), "signature": values.get("signature"), "latitude": values.get("latitude"),
++		"longitude": values.get("longitude"), "device_captured_at": values.get("captured_at"), "remarks": note,
++		"tms_failure_code": values.get("failure_code") if status == "Failed" else None, "items": items})
++	pod.insert()
++	waiting = None
++	if not pod.has_permission("submit"):
++		waiting = _("Waits for the office to verify it.")
++	else:
++		frappe.db.savepoint("verify_pod")
++		try:
++			pod.submit()
++		except frappe.ValidationError as e:
++			frappe.db.rollback(save_point="verify_pod")
++			frappe.clear_messages()
++			waiting = frappe.utils.strip_html(str(e))
++	return {"pod": pod.name, "job": job, "status": status, "waiting": waiting}
++
++
++def _values(actual_arrival, actual_departure, **more):
++	if not actual_arrival or not actual_departure:
++		frappe.throw(_("Enter the arrival and departure times."))
++	arrival, departure = get_datetime(actual_arrival), get_datetime(actual_departure)
++	if departure < arrival:
++		frappe.throw(_("Departure is before arrival."))
++	return {**more, "actual_arrival": arrival, "actual_departure": departure}
++
++
++def _drops(doc, outlet):
++	return [s for s in doc.stops if s.location == outlet and s.stop_type in DROPS]
++
++
++@frappe.whitelist(methods=["POST"])
++def record_stop(trip, outlet, actual_arrival, actual_departure, note=None, short=None, received_by=None, signature=None,
++		latitude=None, longitude=None, captured_at=None, failure_code=None, source="Office", modified=None):
++	"""Result of one outlet. `short` lists only the lines that were not delivered in full: {order, line, qty}.
++	Sending a recorded stop again is a change, which needs approval."""
++	doc = _open(trip, modified)
++	_expect(doc, "Dispatched")
++	values = _values(actual_arrival, actual_departure, note=note, received_by=received_by, signature=signature, latitude=flt(latitude) or None,
++		longitude=flt(longitude) or None, captured_at=captured_at, failure_code=failure_code)
++	if values["actual_arrival"] < get_datetime(doc.actual_start):
++		frappe.throw(_("The trip had not started yet."))
++	stops = _drops(doc, outlet)
++	if not stops:
++		frappe.throw(_("This stop is not on the trip."))
++	lines = frappe.parse_json(short) or []
++	if captured_at and frappe.db.exists("Proof of Delivery", {"trip": doc.name, "trip_stop_id": ["in", [s.trip_stop_id for s in stops]],
++			"device_captured_at": get_datetime(captured_at), "docstatus": ["<", 2]}):
++		# the phone sent this result before and did not hear the answer
++		return _result(doc, proofs=[{"pod": name, "waiting": None} for name in _proofs(doc, stops)])
++	if any(s.stop_status in DONE for s in stops):
++		return _request_change(doc, outlet, stops, values, lines)
++	return _result(doc, proofs=_apply_stop(doc, stops, values, lines, source))
++
++
++def _apply_stop(doc, stops, values, lines, source):
++	source = source if source in ("Office", "Driver App") else "Office"
++	short = {(x["order"], cint(x["line"])): flt(x["qty"]) for x in lines}
++	proofs = [_pod(doc, s, s.transport_job, short, values, source) for s in stops if s.transport_job]
++	failed = {p["job"] for p in proofs if p["status"] == "Failed"}
++	names = {s.name for s in stops}
++	doc.reload()  # a verified proof writes on the trip
++	for stop in doc.stops:
++		if stop.name in names:
++			stop.actual_arrival, stop.actual_departure = values["actual_arrival"], values["actual_departure"]
++			stop.stop_status = "Failed" if stop.transport_job in failed else "Completed"
++			stop.failure_reason = (values.get("note") or "").strip()
++			stop.arrival_source = "Driver App" if source == "Driver App" else "Manual"
++	for row in doc.allocations:
++		proof = next((p for p in proofs if p["job"] == row.transport_job), None)
++		if proof:
++			row.allocation_status, row.proof_of_delivery = ALLOCATION[proof["status"]], proof["pod"]
++	doc.save(ignore_permissions="Driver Portal User" in frappe.get_roles())  # a driver may write but not submit
++	_log(doc, _("Stop {0} recorded: {1}").format(stops[0].location, ", ".join(f"{p['pod']} {p['status']}" for p in proofs) or _("no job")))
++	return proofs
++
++
++def _proofs(doc, stops):
++	return frappe.get_all("Proof of Delivery", filters={"trip": doc.name, "trip_stop_id": ["in", [s.trip_stop_id for s in stops]], "docstatus": ["<", 2]},
++		pluck="name")
++
++
++def _request_change(doc, outlet, stops, values, lines):
++	reason = (values.get("note") or "").strip()
++	if not reason:
++		frappe.throw(_("Write down why this recorded stop is changed."))
++	old = {"actual_arrival": str(stops[0].actual_arrival), "actual_departure": str(stops[0].actual_departure), "note": stops[0].failure_reason,
++		"proofs": [{"pod": name, "items": [{"item": i.item, "delivered": i.delivered_quantity} for i in frappe.get_doc("Proof of Delivery", name).items]}
++			for name in _proofs(doc, stops)]}
++	new = {**{k: str(v) for k, v in values.items() if v}, "short": lines}
++	change = frappe.get_doc({"doctype": "Transport Trip Change", "trip": doc.name, "outlet": outlet, "reason": reason, "old_value": frappe.as_json(old),
++		"new_value": frappe.as_json(new), "status": "Pending", "requested_by": frappe.session.user, "requested_at": now_datetime()})
++	change.insert(ignore_permissions=True)
++	_log(doc, _("Change of stop {0} requested: {1}").format(outlet, change.name))
++	approved = bool(set(APPROVERS) & set(frappe.get_roles()))
++	if approved:
++		decide_change(change.name, 1)
++	return _result(doc, change=change.name, approved=approved)
++
++
++def _withdraw(doc, proof):
++	"""Takes back the proof that a change replaces, with the redelivery draft it created."""
++	for job in frappe.get_all("Transport Job", filters={"tms_source_pod": proof.name}, fields=["name", "docstatus"]):
++		if job.docstatus == 1:
++			frappe.throw(_("Redelivery job {0} is already in use. Cancel it first.").format(job.name))
++		proof.db_set("tms_redelivery_job", None, update_modified=False)
++		frappe.delete_doc("Transport Job", job.name, force=True, ignore_permissions=True)
++	for row in doc.allocations:
++		if row.proof_of_delivery == proof.name:
++			row.db_set("proof_of_delivery", None, update_modified=False)
++	if proof.docstatus == 1:
++		proof.flags.ignore_links = True  # the trip and its issues keep naming the cancelled proof in their history
++		proof.cancel()
++	else:
++		frappe.delete_doc("Proof of Delivery", proof.name, force=True)
++
++
++@frappe.whitelist(methods=["POST"])
++def decide_change(change, approve, comment=None):
++	"""Approve or reject a change asked for after the trip started. Approval replaces the proofs of that stop."""
++	frappe.only_for(APPROVERS)
++	req = frappe.get_doc("Transport Trip Change", change, for_update=True)
++	if req.status != "Pending":
++		frappe.throw(_("Change {0} is already {1}.").format(change, req.status))
++	if cint(approve):
++		doc = _open(req.trip)
++		if doc.trip_status == "Closed":
++			frappe.throw(_("Trip {0} is closed. Dispute the Proof of Delivery instead.").format(doc.name))
++		stops = _drops(doc, req.outlet)
++		for name in _proofs(doc, stops):
++			proof = frappe.get_doc("Proof of Delivery", name)
++			if frappe.db.get_value("Transport Job", proof.transport_job, "billing_status") in ("Billed", "Partially Billed"):
++				frappe.throw(_("Job {0} is already billed. Dispute the Proof of Delivery instead.").format(proof.transport_job))
++			_withdraw(doc, proof)
++		doc.reload()
++		new = json.loads(req.new_value)
++		lines = new.pop("short", [])
++		values = _values(new.pop("actual_arrival"), new.pop("actual_departure"), **new)
++		_apply_stop(doc, _drops(doc, req.outlet), values, lines, "Office")
++	req.db_set({"status": "Approved" if cint(approve) else "Rejected", "decided_by": frappe.session.user, "decided_at": now_datetime(),
++		"decision_comment": comment}, notify=True)
++	return req.status
++
++
++@frappe.whitelist(methods=["POST"])
++def close(trip, actual_end, end_odometer=None, delay_reason=None, delay_note=None, modified=None):
++	doc = _open(trip, modified)
++	_expect(doc, "Dispatched")
++	open_stops = {s.location for s in doc.stops if s.stop_type in DROPS and s.stop_status not in DONE}
++	if open_stops:
++		frappe.throw(_("{0} stops have no result yet.").format(len(open_stops)))
++	end = get_datetime(actual_end)
++	last = max((get_datetime(s.actual_departure) for s in doc.stops if s.actual_departure), default=None)
++	if last and end < last:
++		frappe.throw(_("The trip cannot end before it left the last stop."))
++	if end_odometer in (None, "") or flt(end_odometer) < flt(doc.odometer_start):
++		frappe.throw(_("The end odometer is required and must be at least {0}.").format(cint(doc.odometer_start)))
++	over = (time_diff_in_seconds(end, doc.actual_start) - time_diff_in_seconds(doc.planned_end, doc.planned_start)) / 60
++	late = over > cint(setting("late_arrival_tolerance_minutes", 30))
++	if late and not delay_reason:
++		frappe.throw(_("This trip is late. Choose the reason."))
++	doc.odometer_end, doc.actual_end = flt(end_odometer), end
++	doc.tms_delay_reason, doc.tms_delay_note = (delay_reason, delay_note) if late else (None, None)
++	doc.tms_app_closed_at = now_datetime()
++	doc.save(ignore_permissions="Driver Portal User" in frappe.get_roles())
++	if doc.trip_status not in ("Completed", "Closed"):
++		from quantbit_3pl.ils_tms.events.transport_trip import complete_trip
++
++		complete_trip(doc)
++	_log(doc, _("Closed, {0}").format(delay_reason) if late else _("Closed on time"))
++	return _result(doc)
++
++
++@frappe.whitelist(methods=["POST"])
++def cancel(trip, reason, modified=None):
++	"""Before departure only. The jobs become open again."""
++	doc = _open(trip, modified)
++	_expect(doc, "Planned", "Loading")
++	if not (reason or "").strip():
++		frappe.throw(_("Enter a reason."))
++	doc.trip_status, doc.tms_cancel_reason, doc.tms_loading_started_at = "Cancelled", reason.strip(), None
++	doc.flags.ignore_validate = True
++	doc.save()
++	_log(doc, _("Cancelled: {0}").format(reason.strip()))
++	return _result(doc)
++
++
++@frappe.whitelist()
++def driver_trips(date=None):
++	"""Trips for the phone page: the driver's own, or every trip of the day for the office."""
++	mine = frappe.get_all("Driver", filters={"tms_portal_user": frappe.session.user}, pluck="name")
++	filters = {"docstatus": ["<", 2], "trip_status": ["not in", ("Draft", "Cancelled", "Closed")]}
++	if mine:
++		filters["driver"] = ["in", mine]
++	else:
++		frappe.has_permission("Transport Trip", "write", throw=True)
++		filters["trip_date"] = date or frappe.utils.today()
++	rows = frappe.get_all("Transport Trip", filters=filters, fields=["name", "vehicle", "driver", "trip_date"], order_by="trip_date, name", limit=50)
++	for row in rows:
++		row.status = state(frappe.get_doc("Transport Trip", row.name))
++	return [r for r in rows if r.status != "Completed"]
++
++
++@frappe.whitelist()
++def driver_trip(trip):
++	"""Everything the phone needs for one trip, so it can go on without signal."""
++	doc = frappe.get_doc("Transport Trip", trip)
++	doc.check_permission("read")
++	stops = {}
++	for row in sorted(doc.stops, key=lambda s: s.sequence):
++		if row.stop_type not in DROPS:
++			continue
++		stop = stops.get(row.location)
++		if not stop:
++			place = frappe.db.get_value("Logistics Location", row.location, ["location_name", "latitude", "longitude"], as_dict=True) or {}
++			stop = stops[row.location] = {"outlet": row.location, "name": place.get("location_name") or row.location, "latitude": place.get("latitude"),
++				"longitude": place.get("longitude"), "planned": str(row.planned_arrival or "")[11:16], "done": True, "lines": []}
++		stop["done"] = stop["done"] and row.stop_status in DONE
++		if row.transport_job:
++			stop["lines"] += [{"order": row.transport_job, "line": n, "item": line.item, "description": line.item_description,
++				"qty": flt(line.quantity or line.number_of_packages), "uom": line.uom} for n, line in enumerate(_job_lines(row.transport_job))]
++	return {"name": doc.name, "status": state(doc), "vehicle": doc.vehicle, "start_odometer": doc.odometer_start, "actual_start": str(doc.actual_start or ""),
++		"may_dispatch": doc.has_permission("submit"), "stops": list(stops.values())}
+diff --git a/quantbit_3pl/transport_management_system(tms)/doctype/transport_trip/transport_trip.json b/quantbit_3pl/transport_management_system(tms)/doctype/transport_trip/transport_trip.json
+index e14978b..4620274 100644
+--- a/quantbit_3pl/transport_management_system(tms)/doctype/transport_trip/transport_trip.json
++++ b/quantbit_3pl/transport_management_system(tms)/doctype/transport_trip/transport_trip.json
+@@ -4,7 +4,7 @@
+  "module": "Transport Management System(TMS)",
+  "engine": "InnoDB",
+  "creation": "2026-11-27 00:00:00.000000",
+- "modified": "2026-12-29 14:30:00.000000",
++ "modified": "2026-12-30 11:30:00.000000",
+  "owner": "Administrator",
+  "modified_by": "Administrator",
+  "field_order": [
+@@ -96,7 +96,15 @@
+   "amended_from",
+   "layout_column_11_2",
+   "trip_settlement",
+-  "recovery_trip"
++  "recovery_trip",
++  "tms_app_section",
++  "tms_loading_started_at",
++  "tms_app_dispatched_at",
++  "tms_app_closed_at",
++  "tms_delay_reason",
++  "tms_delay_note",
++  "tms_cancel_reason",
++  "tms_loaded_lines"
+  ],
+  "fields": [
+   {
+@@ -695,6 +703,70 @@
+    "allow_on_submit": 1,
+    "read_only": 1,
+    "description": "Who and what carried this trip, and when. Changes are recorded as swap events (Actions > Swap Resources); rows are never edited."
++  },
++  {
++   "fieldname": "tms_app_section",
++   "fieldtype": "Section Break",
++   "label": "Loading and Closing",
++   "no_copy": 1,
++   "collapsible": 1
++  },
++  {
++   "fieldname": "tms_loading_started_at",
++   "fieldtype": "Datetime",
++   "label": "Loading Started At",
++   "no_copy": 1,
++   "read_only": 1,
++   "allow_on_submit": 1
++  },
++  {
++   "fieldname": "tms_app_dispatched_at",
++   "fieldtype": "Datetime",
++   "label": "Dispatched in App At",
++   "no_copy": 1,
++   "read_only": 1,
++   "allow_on_submit": 1
++  },
++  {
++   "fieldname": "tms_app_closed_at",
++   "fieldtype": "Datetime",
++   "label": "Closed With Readings At",
++   "no_copy": 1,
++   "read_only": 1,
++   "allow_on_submit": 1
++  },
++  {
++   "fieldname": "tms_delay_reason",
++   "fieldtype": "Data",
++   "label": "Delay Reason",
++   "no_copy": 1,
++   "read_only": 1,
++   "allow_on_submit": 1
++  },
++  {
++   "fieldname": "tms_delay_note",
++   "fieldtype": "Small Text",
++   "label": "Delay Note",
++   "no_copy": 1,
++   "read_only": 1,
++   "allow_on_submit": 1
++  },
++  {
++   "fieldname": "tms_cancel_reason",
++   "fieldtype": "Small Text",
++   "label": "Cancel Reason",
++   "no_copy": 1,
++   "read_only": 1,
++   "allow_on_submit": 1
++  },
++  {
++   "fieldname": "tms_loaded_lines",
++   "fieldtype": "Long Text",
++   "label": "Loaded Lines",
++   "no_copy": 1,
++   "read_only": 1,
++   "allow_on_submit": 1,
++   "hidden": 1
+   }
+  ],
+  "track_changes": 1,
+diff --git a/quantbit_3pl/transport_management_system(tms)/doctype/transport_trip_change/__init__.py b/quantbit_3pl/transport_management_system(tms)/doctype/transport_trip_change/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/quantbit_3pl/transport_management_system(tms)/doctype/transport_trip_change/transport_trip_change.js b/quantbit_3pl/transport_management_system(tms)/doctype/transport_trip_change/transport_trip_change.js
+new file mode 100644
+index 0000000..a3bd1f3
+--- /dev/null
++++ b/quantbit_3pl/transport_management_system(tms)/doctype/transport_trip_change/transport_trip_change.js
+@@ -0,0 +1,10 @@
++frappe.ui.form.on("Transport Trip Change", {
++	refresh(frm) {
++		if (frm.doc.status !== "Pending") return;
++		const decide = (approve) => frappe.prompt({ fieldname: "comment", fieldtype: "Small Text", label: __("Comment") }, ({ comment }) =>
++			frappe.call({ method: "quantbit_3pl.ils_tms.trip_actions.decide_change", args: { change: frm.doc.name, approve, comment }, freeze: true }).then(() => frm.reload_doc()),
++			approve ? __("Approve change") : __("Reject change"));
++		frm.add_custom_button(__("Approve"), () => decide(1)).addClass("btn-primary");
++		frm.add_custom_button(__("Reject"), () => decide(0));
++	},
++});
+diff --git a/quantbit_3pl/transport_management_system(tms)/doctype/transport_trip_change/transport_trip_change.json b/quantbit_3pl/transport_management_system(tms)/doctype/transport_trip_change/transport_trip_change.json
+new file mode 100644
+index 0000000..faf214e
+--- /dev/null
++++ b/quantbit_3pl/transport_management_system(tms)/doctype/transport_trip_change/transport_trip_change.json
+@@ -0,0 +1,139 @@
++{
++ "doctype": "DocType",
++ "name": "Transport Trip Change",
++ "module": "Transport Management System(TMS)",
++ "autoname": "TTCH-.YYYY.-.#####",
++ "naming_rule": "Expression (old style)",
++ "creation": "2026-12-30 11:30:00",
++ "modified": "2026-12-30 11:30:00",
++ "modified_by": "Administrator",
++ "owner": "Administrator",
++ "engine": "InnoDB",
++ "in_create": 1,
++ "track_changes": 1,
++ "fields": [
++  {
++   "fieldname": "trip",
++   "fieldtype": "Link",
++   "label": "Trip",
++   "options": "Transport Trip",
++   "reqd": 1,
++   "in_list_view": 1,
++   "read_only": 1
++  },
++  {
++   "fieldname": "outlet",
++   "fieldtype": "Link",
++   "label": "Outlet",
++   "options": "Logistics Location",
++   "in_list_view": 1,
++   "read_only": 1
++  },
++  {
++   "fieldname": "status",
++   "fieldtype": "Select",
++   "label": "Status",
++   "options": "Pending\nApproved\nRejected",
++   "default": "Pending",
++   "in_list_view": 1,
++   "read_only": 1
++  },
++  {
++   "fieldname": "reason",
++   "fieldtype": "Small Text",
++   "label": "Reason",
++   "reqd": 1,
++   "read_only": 1
++  },
++  {
++   "fieldname": "old_value",
++   "fieldtype": "Code",
++   "label": "Old Value",
++   "options": "JSON",
++   "read_only": 1
++  },
++  {
++   "fieldname": "new_value",
++   "fieldtype": "Code",
++   "label": "New Value",
++   "options": "JSON",
++   "read_only": 1
++  },
++  {
++   "fieldname": "requested_by",
++   "fieldtype": "Link",
++   "label": "Requested By",
++   "options": "User",
++   "read_only": 1
++  },
++  {
++   "fieldname": "requested_at",
++   "fieldtype": "Datetime",
++   "label": "Requested At",
++   "read_only": 1
++  },
++  {
++   "fieldname": "decided_by",
++   "fieldtype": "Link",
++   "label": "Decided By",
++   "options": "User",
++   "read_only": 1
++  },
++  {
++   "fieldname": "decided_at",
++   "fieldtype": "Datetime",
++   "label": "Decided At",
++   "read_only": 1
++  },
++  {
++   "fieldname": "decision_comment",
++   "fieldtype": "Small Text",
++   "label": "Comment",
++   "read_only": 1
++  }
++ ],
++ "field_order": [
++  "trip",
++  "outlet",
++  "status",
++  "reason",
++  "old_value",
++  "new_value",
++  "requested_by",
++  "requested_at",
++  "decided_by",
++  "decided_at",
++  "decision_comment"
++ ],
++ "permissions": [
++  {
++   "role": "System Manager",
++   "read": 1,
++   "report": 1
++  },
++  {
++   "role": "Transport Operations Manager",
++   "read": 1,
++   "report": 1
++  },
++  {
++   "role": "TMS Administrator",
++   "read": 1,
++   "report": 1
++  },
++  {
++   "role": "Transport Operations User",
++   "read": 1,
++   "report": 1
++  },
++  {
++   "role": "Transport Dispatcher",
++   "read": 1,
++   "report": 1
++  }
++ ],
++ "sort_field": "creation",
++ "sort_order": "DESC",
++ "links": [],
++ "actions": []
++}
+\ No newline at end of file
+diff --git a/quantbit_3pl/transport_management_system(tms)/doctype/transport_trip_change/transport_trip_change.py b/quantbit_3pl/transport_management_system(tms)/doctype/transport_trip_change/transport_trip_change.py
+new file mode 100644
+index 0000000..03b699f
+--- /dev/null
++++ b/quantbit_3pl/transport_management_system(tms)/doctype/transport_trip_change/transport_trip_change.py
+@@ -0,0 +1,5 @@
++from frappe.model.document import Document
++
++
++class TransportTripChange(Document):
++	pass
+diff --git a/quantbit_3pl/www/driver-trip.html b/quantbit_3pl/www/driver-trip.html
+new file mode 100644
+index 0000000..51abdad
+--- /dev/null
++++ b/quantbit_3pl/www/driver-trip.html
+@@ -0,0 +1,206 @@
++<!doctype html>
++<html lang="en">
++<head>
++<meta charset="utf-8">
++<meta name="viewport" content="width=device-width, initial-scale=1">
++<title>Driver trip</title>
++<style>
++:root { color-scheme: light dark; --line: #8884; --accent: #2563eb; }
++body { font: 16px/1.4 system-ui, sans-serif; margin: 0; padding: 12px; max-width: 640px; margin-inline: auto; }
++h1 { font-size: 20px; margin: 4px 0; } h2 { font-size: 17px; margin: 0; }
++.card { border: 1px solid var(--line); border-radius: 10px; padding: 12px; margin: 10px 0; }
++button, .button, input, select, textarea { font: inherit; min-height: 44px; border-radius: 8px; border: 1px solid var(--line); padding: 8px 12px; box-sizing: border-box; }
++button, .button { cursor: pointer; display: inline-flex; align-items: center; background: transparent; color: inherit; text-decoration: none; margin: 4px 4px 0 0; }
++button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
++input, select, textarea { width: 100%; background: transparent; color: inherit; }
++label { display: block; margin-top: 10px; font-weight: 600; }
++.row { display: flex; gap: 8px; align-items: center; margin-top: 6px; } .row span { flex: 1; min-width: 0; } .row input { width: 90px; }
++canvas { border: 1px dashed var(--line); border-radius: 8px; width: 100%; height: 140px; touch-action: none; background: #fff; }
++#state { position: sticky; top: 0; background: Canvas; padding: 6px 0; font-size: 14px; }
++.muted { opacity: .7; font-size: 14px; } .error { color: #dc2626; }
++</style>
++</head>
++<body>
++<div id="state"></div>
++<main id="main">Loading…</main>
++<script>
++const CSRF = {{ csrf_token | tojson }};
++const API = "/api/method/quantbit_3pl.ils_tms.trip_actions.";
++const main = document.getElementById("main"), bar = document.getElementById("state");
++const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
++// The time on the phone, written the way ERPNext reads it.
++const now = () => new Intl.DateTimeFormat("sv-SE", { dateStyle: "short", timeStyle: "medium" }).format(new Date());
++
++// Kept on the phone, so nothing is lost without signal or when the page is opened again.
++const db = new Promise((ok, no) => {
++	const r = indexedDB.open("driver-trip", 1);
++	r.onupgradeneeded = () => { r.result.createObjectStore("cache"); r.result.createObjectStore("queue", { autoIncrement: true }); };
++	r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error);
++});
++const tx = async (store, mode, run) => { const d = await db; return new Promise((ok, no) => { const t = d.transaction(store, mode); const q = run(t.objectStore(store)); t.oncomplete = () => ok(q.result); t.onerror = () => no(t.error); }); };
++
++class Refused extends Error {}
++async function call(method, args, post) {
++	const url = API + method + (post ? "" : "?" + new URLSearchParams(args));
++	const res = await fetch(url, post ? { method: "POST", headers: { "Content-Type": "application/json", "X-Frappe-CSRF-Token": CSRF }, body: JSON.stringify(args) } : {});
++	const body = await res.json().catch(() => ({}));
++	if (res.ok) return body.message;
++	let text = body.exception || res.statusText;
++	try { text = JSON.parse(body._server_messages).map((m) => JSON.parse(m).message).join(" "); } catch {}
++	text = text.replace(/<[^>]*>/g, "");
++	// 4xx other than a lost sign-in is an answer. Anything else is tried again later.
++	throw res.status >= 500 || res.status === 403 ? new Error(text) : new Refused(text);
++}
++async function read(key, method, args) {
++	try { const data = await call(method, args); await tx("cache", "readwrite", (s) => s.put(data, key)); return data; }
++	catch (e) { const kept = await tx("cache", "readonly", (s) => s.get(key)); if (kept === undefined || e instanceof Refused) throw e; return kept; }
++}
++
++async function upload(pod, photo, n) {
++	const form = new FormData();
++	form.append("file", await (await fetch(photo)).blob(), `${pod}-${n}.jpg`);
++	form.append("doctype", "Proof of Delivery"); form.append("docname", pod); form.append("is_private", "1");
++	const res = await fetch("/api/method/upload_file", { method: "POST", headers: { "X-Frappe-CSRF-Token": CSRF }, body: form });
++	if (!res.ok) throw new Error("A photo could not be sent.");
++}
++
++let sending = false, problem = "";
++async function send() {
++	if (sending) return;
++	sending = true;
++	try {
++		for (const key of await tx("queue", "readonly", (s) => s.getAllKeys())) {
++			const job = await tx("queue", "readonly", (s) => s.get(key));
++			try {
++				if (!job.pods) {
++					const done = await call(job.method, job.args, true);
++					job.pods = (done.proofs || []).map((p) => p.pod);
++					problem = (done.proofs || []).filter((p) => p.waiting).map((p) => `${p.pod}: ${p.waiting}`).join(" ");
++					if (done.approved === false) problem = "The change waits for approval.";
++					await tx("queue", "readwrite", (s) => s.put(job, key));
++				}
++				while (job.pods[0] && job.photos.length) {
++					await upload(job.pods[0], job.photos[0], job.photos.length);
++					job.photos.shift();
++					await tx("queue", "readwrite", (s) => s.put(job, key));
++				}
++				await tx("queue", "readwrite", (s) => s.delete(key));
++			} catch (e) {
++				problem = e.message;
++				if (e instanceof Refused) { job.refused = true; await tx("queue", "readwrite", (s) => s.put(job, key)); }
++				break;
++			}
++		}
++	} finally { sending = false; await status(); }
++}
++async function status() {
++	const keys = await tx("queue", "readonly", (s) => s.getAllKeys()), n = keys.length;
++	bar.innerHTML = `${navigator.onLine ? "" : "No signal. "}${n ? `${n} waiting to be sent. Keep this page open. <button id="retry">Send now</button><button id="drop">Discard the first</button>` : "Everything is sent."} <span class="error">${esc(problem)}</span>`;
++	document.getElementById("drop")?.addEventListener("click", async () => {
++		if (!confirm("Delete the first entry that is waiting? It will not be sent.")) return;
++		await tx("queue", "readwrite", (s) => s.delete(keys[0]));
++		problem = "";
++		await status(); await show();
++	});
++	document.getElementById("retry")?.addEventListener("click", () => send().then(show));
++}
++async function enqueue(method, args, photos = []) {
++	await tx("queue", "readwrite", (s) => s.add({ method, args, photos }));
++	await send();
++	await show();
++}
++
++async function show() {
++	const name = location.hash.slice(1);
++	try { name ? await showTrip(name) : await showList(); }
++	catch (e) { main.innerHTML = `<p class="error">${esc(e.message)}</p><a class="button" href="#">Back</a>`; }
++}
++async function showList() {
++	const trips = await read("trips", "driver_trips", {});
++	main.innerHTML = `<h1>Trips</h1>` + (trips.map((t) => `<div class="card"><h2>${esc(t.name)}</h2><div class="muted">${esc(t.trip_date)} · ${esc(t.vehicle)} · ${esc(t.status)}</div><a class="button" href="#${esc(t.name)}">Open</a></div>`).join("") || "<p>No trip for you today.</p>");
++}
++async function showTrip(name) {
++	const trip = await read("trip " + name, "driver_trip", { trip: name });
++	const queued = (await tx("queue", "readonly", (s) => s.getAll())).filter((j) => j.args.trip === name);
++	const waits = new Set(queued.map((j) => j.args.outlet));
++	const left = trip.stops.filter((s) => !s.done && !waits.has(s.outlet)).length;
++	let top = "";
++	if (trip.status === "Planned") top = `<button class="primary" data-do="start_loading">Start loading</button>`;
++	if (trip.status === "Loading") top = trip.may_dispatch ? `<label>Start odometer (km)<input id="km" inputmode="numeric"></label><button class="primary" data-do="dispatch">Start trip</button>` : `<p>The office dispatches this trip.</p>`;
++	if (trip.status === "Dispatched" && !left) top = `<div class="card"><label>End odometer (km)<input id="km" inputmode="numeric"></label><label>Delay reason, if late<select id="reason"><option value=""></option><option>Traffic</option><option>Outlet not ready</option><option>Loading delay</option><option>Vehicle breakdown</option><option>Other</option></select></label><label>Delay note<textarea id="dnote"></textarea></label><button class="primary" data-do="close">Close trip</button></div>`;
++	main.innerHTML = `<a class="button" href="#">All trips</a><h1>${esc(trip.name)}</h1><div class="muted">${esc(trip.vehicle)} · ${esc(trip.status)}</div>${top}` +
++		trip.stops.map((s, i) => `<div class="card"><h2>${i + 1}. ${esc(s.name)}</h2><div class="muted">Planned ${esc(s.planned)} · ${s.lines.length} lines ${waits.has(s.outlet) ? "· waiting to be sent" : s.done ? "· done" : ""}</div>
++			${s.latitude ? `<a class="button" target="_blank" rel="noopener" href="https://www.google.com/maps/dir/?api=1&destination=${+s.latitude},${+s.longitude}">Navigate</a>` : ""}
++			${trip.status === "Dispatched" && !s.done && !waits.has(s.outlet) ? `<button class="primary" data-stop="${i}">Arrived</button>` : ""}</div>`).join("");
++	main.querySelectorAll("[data-stop]").forEach((b) => b.addEventListener("click", () => showStop(trip, trip.stops[+b.dataset.stop])));
++	main.querySelector("[data-do]")?.addEventListener("click", (e) => {
++		const method = e.target.dataset.do, km = document.getElementById("km")?.value;
++		if (method !== "start_loading" && !/^\d+$/.test(km || "")) return alert("Enter the odometer reading.");
++		const args = { trip: trip.name };
++		if (method === "dispatch") Object.assign(args, { actual_start: now(), start_odometer: km });
++		if (method === "close") Object.assign(args, { actual_end: now(), end_odometer: km, delay_reason: document.getElementById("reason").value, delay_note: document.getElementById("dnote").value });
++		enqueue(method, args);
++	});
++}
++
++const shrink = async (file) => {
++	const img = await createImageBitmap(file), k = Math.min(1, 1280 / Math.max(img.width, img.height));
++	const c = Object.assign(document.createElement("canvas"), { width: img.width * k, height: img.height * k });
++	c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
++	return c.toDataURL("image/jpeg", 0.7);
++};
++async function showStop(trip, stop) {
++	const draft = "arrival " + trip.name + " " + stop.outlet;
++	let arrival = await tx("cache", "readonly", (s) => s.get(draft));
++	if (!arrival) {
++		arrival = { at: now() };
++		await tx("cache", "readwrite", (s) => s.put(arrival, draft));
++		navigator.geolocation?.getCurrentPosition((p) => { arrival.latitude = p.coords.latitude; arrival.longitude = p.coords.longitude; tx("cache", "readwrite", (s) => s.put(arrival, draft)); }, () => {}, { timeout: 15000 });
++	}
++	main.innerHTML = `<button id="back">Back</button><h1>${esc(stop.name)}</h1><div class="muted">Arrived ${esc(arrival.at.slice(11, 16))}</div>
++		<label>Delivered quantity</label><div class="muted">Change only what was not delivered in full.</div>
++		${stop.lines.map((l, i) => `<div class="row"><span>${esc(l.item)}<div class="muted">${esc(l.description)} · of ${l.qty} ${esc(l.uom || "")}</div></span><input inputmode="decimal" data-line="${i}" value="${l.qty}" aria-label="Delivered ${esc(l.item)}"></div>`).join("")}
++		<button id="none">Nothing delivered</button>
++		<label>Why nothing was delivered<select id="code"><option value=""></option><option>Outlet Closed</option><option>No Authorised Receiver</option><option>Customer Refused</option><option>Access Restricted</option><option>Incorrect Address</option></select></label>
++		<label>Remarks (required if anything is short)<textarea id="note"></textarea></label>
++		<label>Received by<input id="by" autocomplete="off"></label>
++		<label>Signature</label><canvas id="sign" width="600" height="280"></canvas><button id="clear">Clear signature</button>
++		<label>Photos<input id="photos" type="file" accept="image/*" capture="environment" multiple></label>
++		<button class="primary" id="save">Save and send</button> <span class="error" id="err"></span>`;
++	const $ = (id) => document.getElementById(id), inputs = [...main.querySelectorAll("[data-line]")];
++	const pad = $("sign").getContext("2d");
++	let drawn = false, down = false;
++	const at = (e) => { const r = e.target.getBoundingClientRect(); return [(e.clientX - r.left) * (600 / r.width), (e.clientY - r.top) * (280 / r.height)]; };
++	$("sign").addEventListener("pointerdown", (e) => { down = true; pad.lineWidth = 3; pad.strokeStyle = "#000"; pad.beginPath(); pad.moveTo(...at(e)); });
++	$("sign").addEventListener("pointermove", (e) => { if (down) { pad.lineTo(...at(e)); pad.stroke(); drawn = true; } });
++	addEventListener("pointerup", () => (down = false));
++	$("clear").onclick = () => { pad.clearRect(0, 0, 600, 280); drawn = false; };
++	$("none").onclick = () => inputs.forEach((i) => (i.value = 0));
++	$("back").onclick = show;
++	$("save").onclick = async () => {
++		const short = [];
++		let total = 0;
++		for (const input of inputs) {
++			const line = stop.lines[+input.dataset.line], qty = Number(input.value);
++			if (input.value === "" || !(qty >= 0 && qty <= line.qty)) return ($("err").textContent = `Check the quantity of ${line.item}.`);
++			total += qty;
++			if (qty < line.qty) short.push({ order: line.order, line: line.line, qty });
++		}
++		if (short.length && !$("note").value.trim()) return ($("err").textContent = "Write why not everything was delivered.");
++		if (!total && !$("code").value) return ($("err").textContent = "Choose why nothing was delivered.");
++		if (total && !$("by").value.trim()) return ($("err").textContent = "Enter who received the goods.");
++		$("save").disabled = true;
++		const photos = [];
++		for (const f of $("photos").files) photos.push(await shrink(f));
++		await enqueue("record_stop", { trip: trip.name, outlet: stop.outlet, actual_arrival: arrival.at, actual_departure: now(), captured_at: arrival.at, note: $("note").value.trim(), short, received_by: $("by").value.trim(),
++			signature: drawn ? $("sign").toDataURL() : null, latitude: arrival.latitude, longitude: arrival.longitude, failure_code: total ? null : $("code").value, source: "Driver App" }, photos);
++	};
++}
++
++addEventListener("hashchange", show);
++addEventListener("online", () => send().then(show));
++setInterval(send, 60000);
++send().then(show);
++</script>
++</body>
++</html>
+diff --git a/quantbit_3pl/www/driver_trip.py b/quantbit_3pl/www/driver_trip.py
+new file mode 100644
+index 0000000..ddf3360
+--- /dev/null
++++ b/quantbit_3pl/www/driver_trip.py
+@@ -0,0 +1,11 @@
++import frappe
++
++no_cache = 1
++
++
++def get_context(context):
++	if frappe.session.user == "Guest":
++		frappe.local.flags.redirect_location = "/login?redirect-to=/driver-trip"
++		raise frappe.Redirect
++	context.csrf_token = frappe.sessions.get_csrf_token()
++	context.no_breadcrumbs = 1

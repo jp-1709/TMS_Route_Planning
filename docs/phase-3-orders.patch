@@ -1,0 +1,349 @@
+diff --git a/quantbit_3pl/ils_tms/order_import.py b/quantbit_3pl/ils_tms/order_import.py
+new file mode 100644
+index 0000000..181699f
+--- /dev/null
++++ b/quantbit_3pl/ils_tms/order_import.py
+@@ -0,0 +1,182 @@
++"""Orders from the client's Excel sheet ("Distribution Order"), sent by the TMS Route Planning app after it has checked the file.
++
++Each reference number becomes one Transport Request with its Transport Job, completely or not at all. A reference that already has a live request is
++refused, so uploading the same file twice creates nothing new."""
++import frappe
++from frappe import _
++from frappe.utils import cint, flt, get_time, getdate, now_datetime, nowdate
++
++from quantbit_3pl.ils_tms.settings import setting
++
++MARK = "IMPORT:"
++MAX_ORDERS = 100
++
++
++@frappe.whitelist()
++def existing_references(references):
++	"""Which of these reference numbers already have a request that is not cancelled."""
++	frappe.has_permission("Transport Request", "read", throw=True)
++	return sorted(_existing(_list(references)))
++
++
++@frappe.whitelist()
++def recent(limit=50):
++	frappe.has_permission("Transport Order Import", "read", throw=True)
++	return frappe.get_all("Transport Order Import", fields=["name", "owner", "creation", "modified", "file_name", "received_at", "order_count", "line_count"], order_by="received_at desc", limit=min(cint(limit) or 50, 200))
++
++
++@frappe.whitelist(methods=["POST"])
++def commit_orders(upload, filename, orders):
++	"""Create the orders. Returns the references created, which of those wait for approval, and why the others were refused."""
++	for ptype in ("create", "submit"):
++		frappe.has_permission("Transport Request", ptype, throw=True)
++	orders = _list(orders)
++	if len(orders) > MAX_ORDERS:
++		frappe.throw(_("Send at most {0} orders at a time.").format(MAX_ORDERS))
++	upload = str(upload or "").strip()[:60]
++	if not upload:
++		frappe.throw(_("The upload has no ID."))
++	created, failed, waiting, lines, cache = [], [], [], 0, {}
++	for i, order in enumerate(orders):
++		reference = str(order.get("reference_number") or "").strip()
++		point = f"order_import_{i}"
++		frappe.db.savepoint(point)
++		try:
++			if not _create(upload, reference, order, cache):
++				waiting.append(reference)  # saved, but it needs an approval or a credit release first
++			created.append(reference)
++			lines += len(order["items"])
++		except (frappe.ValidationError, frappe.PermissionError) as e:
++			frappe.db.rollback(save_point=point)
++			frappe.clear_messages()
++			failed.append({"name": reference, "message": frappe.utils.strip_html(str(e)) or e.__class__.__name__})
++	if created:
++		_record(upload, filename, len(created), lines)
++	return {"created": created, "failed": failed, "waiting": waiting}
++
++
++def _list(value):
++	value = frappe.parse_json(value) if isinstance(value, str) else value
++	if not isinstance(value, list):
++		frappe.throw(_("A list was expected."))
++	return value
++
++
++def _existing(references, lock=False):
++	names = tuple({str(r).strip() for r in references if str(r or "").strip()})
++	if not names:
++		return set()
++	rows = frappe.db.sql(f"""select customer_reference, external_reference from `tabTransport Request`
++		where docstatus < 2 and (customer_reference in %(n)s or external_reference in %(n)s) {"for update" if lock else ""}""", {"n": names})
++	return {x for row in rows for x in row if x in names}
++
++
++def _place(code, label):
++	"""A location by its ID, or by the client's code for it."""
++	code = str(code or "").strip()
++	fields = ["name", "active", "custom_wms_store_customer", "tms_access_time_from", "tms_access_time_to"]
++	if code:
++		row = frappe.db.get_value("Logistics Location", code, fields, as_dict=True)
++		if not row:
++			found = frappe.get_all("Logistics Location", filters={"custom_wms_store_code": code, "active": 1}, fields=fields, limit=2)
++			if len(found) > 1:
++				frappe.throw(_("{0} {1} belongs to more than one location.").format(label, code))
++			row = found[0] if found else None
++		if row and row.active:
++			return row
++	frappe.throw(_("{0} {1} is unknown.").format(label, code or _("(blank)")))
++
++
++def _profile(customer):
++	name = frappe.db.get_value("Customer", customer, "tms_default_service_profile")
++	if name:
++		return name
++	service = setting("default_service_type")
++	name = service and frappe.db.get_value("Transport Service Profile", {"active": 1, "logistics_service_type": service}, "name")
++	if not name:
++		frappe.throw(_("Set a default Transport Service Profile on customer {0}.").format(customer))
++	return name
++
++
++def _items(order, cache):
++	"""Request lines, and the temperature class when all lines share one. Weight and size come from the sheet, else from the item."""
++	from quantbit_3pl.warehouse_management_system.doctype.wms_wave.distribution import _item_measures
++
++	out, classes, unknown = [], set(), []
++	for n, line in enumerate(order.get("items") or [], 1):
++		code, qty = str(line.get("item_code") or "").strip(), flt(line.get("qty"))
++		item = frappe.db.get_value("Item", code, ["name", "item_name", "stock_uom", "disabled", "custom_wms_unit_volume"], as_dict=True) if code else None
++		if not item:
++			frappe.throw(_("Item {0} is unknown.").format(code or _("(blank)")))
++		if item.disabled:
++			frappe.throw(_("Item {0} is switched off in ERPNext.").format(code))
++		if qty <= 0:
++			frappe.throw(_("Item {0} has no valid quantity.").format(code))
++		weight, volume, temperature = _item_measures(code, cache)
++		weight = flt(line.get("weight_kg")) or weight or 0
++		volume = volume or flt(item.custom_wms_unit_volume)
++		if not weight or not volume:
++			unknown.append(code)
++		classes.add(temperature)
++		out.append({"request_line_id": f"L{n}", "item": code, "item_description": item.item_name, "quantity": qty, "number_of_packages": qty, "uom": item.stock_uom,
++			"gross_weight": flt(qty * weight, 6), "volume": flt(qty * volume, 6), "pickup_stop_id": "S1", "delivery_stop_id": "S2"})
++	if not out:
++		frappe.throw(_("The order has no items."))
++	notes = []
++	if unknown:
++		notes.append(_("no weight or size for {0}").format(", ".join(sorted(set(unknown)))))
++	if len(classes) > 1:
++		notes.append(_("mixed temperatures: {0}").format(", ".join(sorted(c or _("none") for c in classes))))
++	return out, (next(iter(classes)) if len(classes) == 1 else None), notes
++
++
++def _create(upload, reference, order, cache):
++	from quantbit_3pl.warehouse_management_system.doctype.wms_wave.distribution import _approve
++
++	if not reference:
++		frappe.throw(_("The order has no reference number."))
++	if (order.get("order_category") or "Delivery") != "Delivery":
++		frappe.throw(_("Only orders of category Delivery can be imported."))
++	try:
++		date = getdate(order.get("shipment_date") or None) if order.get("shipment_date") else None
++	except Exception:
++		date = None
++	if not date:
++		frappe.throw(_("The shipment date is missing or not a date."))
++	outlet, source = _place(order.get("outlet"), _("Outlet")), _place(order.get("source_address"), _("Source address"))
++	customer = outlet.custom_wms_store_customer
++	if not customer:
++		frappe.throw(_("Outlet {0} has no customer. Fill Store Customer on its Logistics Location.").format(outlet.name))
++	frappe.db.get_value("Customer", customer, "name", for_update=True)  # two people uploading the same file take turns
++	if _existing([reference], lock=True):
++		frappe.throw(_("Reference {0} was already imported.").format(reference))
++	items, temperature, notes = _items(order, cache)
++	start, end = outlet.tms_access_time_from, outlet.tms_access_time_to
++	request = frappe.get_doc({
++		"doctype": "Transport Request", "request_date": nowdate(), "request_stage": "Order", "requesting_module": "Manual", "priority": "Normal", "customer": customer,
++		"company": frappe.defaults.get_user_default("Company") or frappe.db.get_single_value("Global Defaults", "default_company"), "service_profile": _profile(customer),
++		"customer_reference": reference, "external_reference": reference, "source_line_key": f"{MARK}{upload}", "temperature_class": temperature,
++		"requested_delivery_from": f"{date} {get_time(start) if start else '00:00:00'}", "requested_delivery_to": f"{date} {get_time(end) if end else '23:59:59'}",
++		"special_instructions": "\n".join(x for x in (order.get("remarks"), "; ".join(notes)) if x) or None,
++		"stops": [{"stop_id": "S1", "sequence": 1, "stop_type": "Pickup", "location": source.name, "loading_required": 1},
++			{"stop_id": "S2", "sequence": 2, "stop_type": "Delivery", "location": outlet.name, "unloading_required": 1}],
++		"items": items,
++	}).insert()
++	# Through the approval workflow, with the user's own rights. The jobs follow in distribution.submit_jobs.
++	if _approve(request) != "Sent":
++		return False
++	if not frappe.db.exists("Transport Job", {"transport_request": request.name, "docstatus": 1}):
++		frappe.throw(_("The transport job was not released. Restart the ERPNext services and try again."))
++	return True
++
++
++def _record(upload, filename, orders, lines):
++	"""Blocks of one file add up on one record."""
++	if frappe.db.exists("Transport Order Import", upload):
++		doc = frappe.get_doc("Transport Order Import", upload, for_update=True)
++	else:
++		doc = frappe.get_doc({"doctype": "Transport Order Import", "upload_id": upload, "file_name": str(filename or "")[:140], "received_at": now_datetime(), "order_count": 0, "line_count": 0})
++	doc.order_count += orders
++	doc.line_count += lines
++	doc.flags.ignore_permissions = True  # the log has no write rights for anyone
++	doc.save()
+diff --git a/quantbit_3pl/ils_tms/tests/test_order_import.py b/quantbit_3pl/ils_tms/tests/test_order_import.py
+new file mode 100644
+index 0000000..eb370d6
+--- /dev/null
++++ b/quantbit_3pl/ils_tms/tests/test_order_import.py
+@@ -0,0 +1,85 @@
++"""Phase 3: orders from the client's Excel sheet."""
++from unittest.mock import patch
++
++import frappe
++from frappe.tests import IntegrationTestCase
++from frappe.utils import add_days, nowdate
++
++from quantbit_3pl.ils_tms import order_import
++from quantbit_3pl.ils_tms.tests import world
++
++EXTRA_TEST_RECORD_DEPENDENCIES = []
++IGNORE_TEST_RECORD_DEPENDENCIES = []
++
++
++class TestOrderImport(IntegrationTestCase):
++	def setUp(self):
++		self._commit = patch.object(frappe.db, "commit", lambda *a, **k: None)
++		self._commit.start()
++		self.w = w = world.build()
++		frappe.db.set_single_value("Transport Settings", "require_transport_request_approval", 0)
++		frappe.db.set_value("Customer", w.customer.name, "tms_default_service_profile", w.profile.name)
++		frappe.db.set_value("Logistics Location", w.destination.name, {"custom_wms_store_customer": w.customer.name, "tms_access_time_from": "07:00:00", "tms_access_time_to": "22:00:00"})
++		frappe.db.set_value("Logistics Location", w.origin.name, "custom_wms_store_code", "P3-WH")
++		for code, disabled in (("P3-A", 0), ("P3-B", 0), ("P3-OFF", 1)):
++			world.get_or_make("Item", code, item_code=code, item_name=code, item_group="Products", stock_uom="Nos", is_stock_item=1, weight_per_unit=2, weight_uom="Kg", disabled=disabled)
++
++	def tearDown(self):
++		frappe.set_user("Administrator")
++		self._commit.stop()
++		frappe.db.rollback()
++		frappe.clear_cache()
++
++	def order(self, reference, *items, **extra):
++		return {"reference_number": reference, "outlet": self.w.destination.name, "shipment_date": add_days(nowdate(), 1), "order_category": "Delivery", "source_address": "P3-WH",
++			"items": [{"item_code": c, "qty": q} for c, q in items or (("P3-A", 5), ("P3-B", 1))], **extra}
++
++	def test_order_becomes_a_job_ready_to_plan(self):
++		out = order_import.commit_orders("XLS-1", "a.xlsx", [self.order("REF-1")])
++		self.assertEqual(out, {"created": ["REF-1"], "failed": [], "waiting": []})
++		request = frappe.get_doc("Transport Request", {"customer_reference": "REF-1"})
++		self.assertEqual((request.docstatus, request.customer, len(request.items), sum(i.quantity for i in request.items), sum(i.gross_weight for i in request.items)), (1, self.w.customer.name, 2, 6, 12))
++		self.assertEqual(request.requested_delivery_to.strftime("%H:%M"), "22:00")
++		job = frappe.get_doc("Transport Job", {"transport_request": request.name})
++		self.assertEqual((job.docstatus, job.origin, job.destination, job.cargo_weight, job.number_of_packages), (1, self.w.origin.name, self.w.destination.name, 12, 6))
++		self.assertEqual(frappe.db.get_value("Transport Order Import", "XLS-1", ["order_count", "line_count"]), (1, 2))
++
++	def test_same_file_twice(self):
++		orders = [self.order("REF-1"), self.order("REF-2")]
++		order_import.commit_orders("XLS-1", "a.xlsx", orders[:1])
++		order_import.commit_orders("XLS-1", "a.xlsx", orders[1:])
++		self.assertEqual(frappe.db.get_value("Transport Order Import", "XLS-1", "order_count"), 2)
++		before = frappe.db.count("Transport Job")
++		self.assertEqual(order_import.existing_references(["REF-1", "REF-2", "REF-3"]), ["REF-1", "REF-2"])
++		again = order_import.commit_orders("XLS-2", "a.xlsx", orders)
++		self.assertEqual((again["created"], len(again["failed"])), ([], 2))
++		self.assertEqual(frappe.db.count("Transport Job"), before)
++		self.assertFalse(frappe.db.exists("Transport Order Import", "XLS-2"))
++
++	def test_a_bad_order_leaves_nothing_behind(self):
++		bad = [self.order("B1", ("P3-A", 1), ("NOPE", 1)), self.order("B2", ("P3-OFF", 1)), self.order("B3", ("P3-A", 0)), self.order("B4", outlet="NOPE"), self.order("B5", source_address=None),
++			self.order("B6", shipment_date="soon"), self.order("B7", order_category="Pickup"), self.order(""), {**self.order("B8"), "items": []}]
++		before = [frappe.db.count(d) for d in ("Transport Request", "Transport Job", "Logistics Job")]
++		out = order_import.commit_orders("XLS-1", "a.xlsx", [*bad, self.order("GOOD")])
++		self.assertEqual(out["created"], ["GOOD"])
++		self.assertEqual(len(out["failed"]), len(bad))
++		self.assertTrue(all(f["message"] for f in out["failed"]))
++		self.assertEqual([frappe.db.count(d) - n for d, n in zip(("Transport Request", "Transport Job", "Logistics Job"), before)], [1, 1, 1])
++
++	def test_a_failure_while_submitting_undoes_the_order(self):
++		before = [frappe.db.count(d) for d in ("Transport Request", "Transport Job", "Logistics Job")]
++		with patch("quantbit_3pl.ils_tms.events.transport_job.on_submit", side_effect=frappe.ValidationError("no")):
++			out = order_import.commit_orders("XLS-1", "a.xlsx", [self.order("REF-1")])
++		self.assertEqual(out["failed"][0]["message"], "no")
++		self.assertEqual([frappe.db.count(d) for d in ("Transport Request", "Transport Job", "Logistics Job")], before)
++
++	def test_waits_for_approval_when_it_is_required(self):
++		with patch("quantbit_3pl.warehouse_management_system.doctype.wms_wave.distribution._approve", return_value="Pending Approval"):
++			out = order_import.commit_orders("XLS-1", "a.xlsx", [self.order("REF-1")])
++		self.assertEqual((out["created"], out["waiting"]), (["REF-1"], ["REF-1"]))
++
++	def test_needs_the_right_to_submit(self):
++		email = f"p3-{frappe.generate_hash(length=6)}@example.com"
++		frappe.get_doc({"doctype": "User", "email": email, "first_name": "P3", "send_welcome_email": 0, "roles": [{"role": "Stock User"}]}).insert(ignore_permissions=True)
++		frappe.set_user(email)
++		self.assertRaises(frappe.PermissionError, order_import.commit_orders, "XLS-1", "a.xlsx", [self.order("REF-1")])
+diff --git a/quantbit_3pl/transport_management_system(tms)/doctype/transport_order_import/__init__.py b/quantbit_3pl/transport_management_system(tms)/doctype/transport_order_import/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/quantbit_3pl/transport_management_system(tms)/doctype/transport_order_import/transport_order_import.json b/quantbit_3pl/transport_management_system(tms)/doctype/transport_order_import/transport_order_import.json
+new file mode 100644
+index 0000000..c600644
+--- /dev/null
++++ b/quantbit_3pl/transport_management_system(tms)/doctype/transport_order_import/transport_order_import.json
+@@ -0,0 +1,34 @@
++{
++ "actions": [],
++ "autoname": "field:upload_id",
++ "creation": "2026-12-29 14:05:00",
++ "doctype": "DocType",
++ "engine": "InnoDB",
++ "field_order": ["upload_id", "file_name", "received_at", "column_break_1", "order_count", "line_count"],
++ "fields": [
++  {"fieldname": "upload_id", "fieldtype": "Data", "label": "Upload ID", "reqd": 1, "unique": 1, "read_only": 1},
++  {"fieldname": "file_name", "fieldtype": "Data", "label": "File Name", "read_only": 1, "in_list_view": 1},
++  {"fieldname": "received_at", "fieldtype": "Datetime", "label": "Received At", "read_only": 1, "in_list_view": 1},
++  {"fieldname": "column_break_1", "fieldtype": "Column Break"},
++  {"fieldname": "order_count", "fieldtype": "Int", "label": "Orders Created", "read_only": 1, "in_list_view": 1},
++  {"fieldname": "line_count", "fieldtype": "Int", "label": "Item Lines", "read_only": 1, "in_list_view": 1}
++ ],
++ "in_create": 1,
++ "links": [],
++ "modified": "2026-12-29 14:05:00",
++ "modified_by": "Administrator",
++ "module": "Transport Management System(TMS)",
++ "name": "Transport Order Import",
++ "naming_rule": "By fieldname",
++ "owner": "Administrator",
++ "permissions": [
++  {"read": 1, "report": 1, "role": "System Manager"},
++  {"read": 1, "report": 1, "role": "TMS Administrator"},
++  {"read": 1, "report": 1, "role": "Transport Planner"},
++  {"read": 1, "report": 1, "role": "Transport Operations Manager"}
++ ],
++ "sort_field": "received_at",
++ "sort_order": "DESC",
++ "states": [],
++ "title_field": "file_name"
++}
+diff --git a/quantbit_3pl/transport_management_system(tms)/doctype/transport_order_import/transport_order_import.py b/quantbit_3pl/transport_management_system(tms)/doctype/transport_order_import/transport_order_import.py
+new file mode 100644
+index 0000000..fdf4006
+--- /dev/null
++++ b/quantbit_3pl/transport_management_system(tms)/doctype/transport_order_import/transport_order_import.py
+@@ -0,0 +1,5 @@
++from frappe.model.document import Document
++
++
++class TransportOrderImport(Document):
++	"""One uploaded order file: what it was called and how many orders it created. Written by ils_tms.order_import."""
+diff --git a/quantbit_3pl/warehouse_management_system/doctype/wms_wave/distribution.py b/quantbit_3pl/warehouse_management_system/doctype/wms_wave/distribution.py
+index e571478..667bf06 100644
+--- a/quantbit_3pl/warehouse_management_system/doctype/wms_wave/distribution.py
++++ b/quantbit_3pl/warehouse_management_system/doctype/wms_wave/distribution.py
+@@ -235,8 +235,9 @@ def _jobs(request):
+ 
+ # ---------------------------------------------------------------- the rest of the flow (doc events, see hooks.py)
+ def submit_jobs(doc, method=None):
+-	"""Jobs of a request sent from a wave are ready to plan as soon as the request is approved (now, after approval or after a credit release)."""
+-	if doc.docstatus != 1 or doc.source_doctype != SOURCE or not any(i.get("wms_pick_list") for i in doc.items):
++	"""Jobs of a request sent from a wave or imported from Excel are ready to plan as soon as the request is approved (now, after approval or after a credit release)."""
++	from_wave = doc.source_doctype == SOURCE and any(i.get("wms_pick_list") for i in doc.items)
++	if doc.docstatus != 1 or not (from_wave or str(doc.source_line_key or "").startswith("IMPORT:")):
+ 		return
+ 	for name in frappe.get_all("Transport Job", filters={"transport_request": doc.name, "docstatus": 0}, pluck="name"):
+ 		job = frappe.get_doc("Transport Job", name)

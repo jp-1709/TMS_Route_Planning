@@ -37,6 +37,8 @@ export interface RouteMapProps {
   /** Places without a trip. */
   loose?: MapPoint[]
   vehicles?: MapVehicle[]
+  /** Where the chosen truck has really been, as [longitude, latitude]. */
+  track?: [number, number][]
   /** Drawn strong while the others fade. */
   focus: string | null
   /** Fills the view. */
@@ -88,7 +90,7 @@ function truckEl(v: MapVehicle) {
   return el
 }
 
-export default function RouteMap({ view, origin, routes, loose, vehicles, focus, picked, onHover, onPick, insets }: RouteMapProps) {
+export default function RouteMap({ view, origin, routes, loose, vehicles, track, focus, picked, onHover, onPick, insets }: RouteMapProps) {
   const theme = usePref('theme')
   const box = useRef<HTMLDivElement>(null)
   const [map, setMap] = useState<MapView | null>(null)
@@ -137,6 +139,8 @@ export default function RouteMap({ view, origin, routes, loose, vehicles, focus,
       m.addLayer({ id: 'routes-edge', type: 'line', source: 'routes', layout: { 'line-join': 'round', 'line-cap': 'round' }, paint: { 'line-color': '#0a111f', 'line-width': 5, 'line-offset': SIDE } }, under)
       m.addLayer({ id: 'routes', type: 'line', source: 'routes', layout: { 'line-join': 'round', 'line-cap': 'round' }, paint: { 'line-color': ['get', 'color'], 'line-width': 3, 'line-offset': SIDE } }, under)
       m.addLayer({ id: 'flow', type: 'line', source: 'routes', filter: ['==', ['get', 'route'], ''], paint: { 'line-color': '#ffffff', 'line-width': 2, 'line-dasharray': [0, 4, 3], 'line-offset': SIDE } }, under)
+      m.addSource('track', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } })
+      m.addLayer({ id: 'track', type: 'line', source: 'track', layout: { 'line-join': 'round' }, paint: { 'line-color': '#ffffff', 'line-width': 2.5, 'line-dasharray': [2, 1.5] } }, under)
       m.addLayer({ id: 'routes-hit', type: 'line', source: 'routes', paint: { 'line-width': 12, 'line-opacity': 0, 'line-offset': SIDE } })
       setMap(m)
     }
@@ -188,6 +192,8 @@ export default function RouteMap({ view, origin, routes, loose, vehicles, focus,
   }, [map, theme])
 
   useEffect(() => void map?.getSource<GeoJSONSource>('routes')?.setData(lines), [map, lines])
+
+  useEffect(() => void map?.getSource<GeoJSONSource>('track')?.setData({ type: 'FeatureCollection', features: track && track.length > 1 ? [{ type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: track } }] : [] }), [map, track])
 
   // ---- Stops, grouped where they would cover each other ----
   useEffect(() => {

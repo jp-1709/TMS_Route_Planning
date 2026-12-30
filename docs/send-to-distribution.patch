@@ -1,0 +1,878 @@
+diff --git a/quantbit_3pl/hooks.py b/quantbit_3pl/hooks.py
+index 4979c05..bfb4908 100644
+--- a/quantbit_3pl/hooks.py
++++ b/quantbit_3pl/hooks.py
+@@ -642,6 +642,13 @@ _ext("Transport Request", "after_insert", "quantbit_3pl.ils_ffms.pod_link.on_req
+ _ext("Transport Request", "on_update", "quantbit_3pl.ils_ffms.pod_link.on_request_event")
+ _ext("Freight Shipment", "validate", "quantbit_3pl.ils_ffms.pod_link.block_completion")
+ 
++# --- Send to Distribution (WMS Wave -> TMS): jobs ready to plan once approved, planned trip shown on the shipment ---
++_DIST = "quantbit_3pl.warehouse_management_system.doctype.wms_wave.distribution."
++for _event in ("on_submit", "on_update_after_submit"):
++	_ext("Transport Request", _event, _DIST + "submit_jobs")
++for _event in ("on_update", "on_update_after_submit", "on_cancel", "on_trash"):
++	_ext("Transport Trip", _event, _DIST + "sync_trip")
++
+ # --- Standard Warehouse tree: every Facility / WMS Warehouse / Zone / Aisle / Bay / Rack / Level / Bin gets a Warehouse with the same ID ---
+ _WMS_TREE = "quantbit_3pl.warehouse_management_system.doctype.wms_warehouse.warehouse_tree."
+ for _dt in ("Logistics Facility", "WMS Warehouse", "WMS Zone", "WMS Aisle", "WMS Bay", "WMS Rack", "WMS Level", "WMS Bin"):
+diff --git a/quantbit_3pl/transport_management_system(tms)/doctype/transport_request_item/transport_request_item.json b/quantbit_3pl/transport_management_system(tms)/doctype/transport_request_item/transport_request_item.json
+index 9ed5c9e..3ef4f4a 100644
+--- a/quantbit_3pl/transport_management_system(tms)/doctype/transport_request_item/transport_request_item.json
++++ b/quantbit_3pl/transport_management_system(tms)/doctype/transport_request_item/transport_request_item.json
+@@ -4,7 +4,7 @@
+  "module": "Transport Management System(TMS)",
+  "engine": "InnoDB",
+  "creation": "2026-11-27 00:00:00.000000",
+- "modified": "2026-11-27 00:00:00.000000",
++ "modified": "2026-12-29 12:00:00.000000",
+  "owner": "Administrator",
+  "modified_by": "Administrator",
+  "field_order": [
+@@ -28,7 +28,10 @@
+   "request_line_id",
+   "layout_column_3_2",
+   "pickup_stop_id",
+-  "delivery_stop_id"
++  "delivery_stop_id",
++  "wms_section",
++  "wms_stage_bin",
++  "wms_pick_list"
+  ],
+  "fields": [
+   {
+@@ -153,6 +156,28 @@
+    "fieldname": "delivery_stop_id",
+    "label": "Delivery Stop ID",
+    "fieldtype": "Data"
++  },
++  {
++   "fieldname": "wms_section",
++   "label": "Warehouse",
++   "fieldtype": "Section Break",
++   "collapsible": 1
++  },
++  {
++   "fieldname": "wms_stage_bin",
++   "label": "Storage Location",
++   "fieldtype": "Link",
++   "options": "WMS Bin",
++   "read_only": 1,
++   "no_copy": 1
++  },
++  {
++   "fieldname": "wms_pick_list",
++   "label": "Pick List",
++   "fieldtype": "Link",
++   "options": "Pick List",
++   "read_only": 1,
++   "no_copy": 1
+   }
+  ],
+  "istable": 1,
+diff --git a/quantbit_3pl/warehouse_management_system/doctype/wms_outbound_shipment/dispatch.py b/quantbit_3pl/warehouse_management_system/doctype/wms_outbound_shipment/dispatch.py
+index a417bb2..24f43dc 100644
+--- a/quantbit_3pl/warehouse_management_system/doctype/wms_outbound_shipment/dispatch.py
++++ b/quantbit_3pl/warehouse_management_system/doctype/wms_outbound_shipment/dispatch.py
+@@ -41,6 +41,12 @@ def _booked_transport(order, pk):
+             vehicle_size=size if size and size in (meta.options or "").split("\n") else None,
+             delivery_date=getdate(t.requested_delivery_to) if t.requested_delivery_to else None,
+         )
++        from quantbit_3pl.warehouse_management_system.doctype.wms_wave.distribution import trip_for_request
++
++        trip = trip_for_request(tr)
++        if trip:  # already planned; a Dock Appointment below still wins
++            out.update(transport_trip=trip.name, vehicle=trip.vehicle, driver=trip.driver, planned_dispatch_datetime=trip.planned_start,
++                vehicle_number=frappe.db.get_value("Vehicle", trip.vehicle, "license_plate") if trip.vehicle else None)
+     appt = frappe.db.get_value(
+         "Dock Appointment",
+         {"dock_reference_doctype": "WMS Packing List", "dock_reference": pk.name, "appointment_status": ["not in", ["Cancelled", "No Show"]]},
+@@ -48,15 +54,14 @@ def _booked_transport(order, pk):
+         as_dict=True,
+     )
+     if appt:
+-        out.update(
+-            dock_appointment=appt.name,
+-            dock=appt.dock_door,
+-            vehicle=appt.vehicle,
+-            vehicle_number=appt.vehicle_registration_number,
+-            driver=appt.driver,
+-            transport_trip=appt.trip,
+-            planned_dispatch_datetime=appt.scheduled_departure,
+-        )
++        out.update(dock_appointment=appt.name, dock=appt.dock_door)
++        out.update({k: v for k, v in {
++            "vehicle": appt.vehicle,
++            "vehicle_number": appt.vehicle_registration_number,
++            "driver": appt.driver,
++            "transport_trip": appt.trip,
++            "planned_dispatch_datetime": appt.scheduled_departure,
++        }.items() if v})
+     return out
+ 
+ 
+@@ -461,17 +466,19 @@ def dispatch_shipment(shipment):
+ # TMS Proof of Delivery -> Delivered (hook)
+ # ---------------------------------------------------------------------------
+ def pod_on_submit(doc, method=None):
+-    if doc.delivery_status not in ("Delivered in Full", "Delivered with Exceptions"):
+-        return
++    delivered = doc.delivery_status in ("Delivered in Full", "Delivered with Exceptions")
+     request = frappe.db.get_value("Transport Job", doc.transport_job, "transport_request") if doc.transport_job else None
+     filters = {"docstatus": 1, "shipment_status": "Dispatched"}
+     shipments = []
+     if request:
+         shipments = frappe.get_all("WMS Outbound Shipment", filters={**filters, "transport_request": request}, pluck="name")
+-    if not shipments and doc.logistics_job:
++    if not shipments and doc.logistics_job and not request:  # with a request, another order of the same Logistics Job must not be marked
+         shipments = frappe.get_all("WMS Outbound Shipment", filters={**filters, "logistics_job": doc.logistics_job}, pluck="name")
+     for name in shipments:
+         sh = frappe.get_doc("WMS Outbound Shipment", name)
++        if not delivered:  # Partially Delivered, Refused, Failed: the warehouse must know that goods are still out or coming back
++            raise_wms_exception_issue(sh.logistics_job, f"{doc.delivery_status}: {sh.name}", doc.remarks or f"Proof of Delivery {doc.name}: {doc.delivery_status}", exception_type="OUTBOUND_EXCEPTION", key=f"PODNOT-{doc.name}-{sh.name}", customer=sh.customer, severity="High")
++            continue
+         frappe.db.set_value(
+             "WMS Outbound Shipment", name, {"shipment_status": "Delivered", "delivery_date": getdate(doc.delivery_datetime)}, update_modified=False
+         )
+diff --git a/quantbit_3pl/warehouse_management_system/doctype/wms_shipment_order/outbound.py b/quantbit_3pl/warehouse_management_system/doctype/wms_shipment_order/outbound.py
+index 403a9af..3861b7b 100644
+--- a/quantbit_3pl/warehouse_management_system/doctype/wms_shipment_order/outbound.py
++++ b/quantbit_3pl/warehouse_management_system/doctype/wms_shipment_order/outbound.py
+@@ -1343,6 +1343,11 @@ def build_transport_request(order):
+             alert=True,
+         )
+         return None
++    delivery_from = delivery_to = None
++    if order.expected_date:  # the order's date is when the consignee expects the goods, not the pickup
++        from quantbit_3pl.warehouse_management_system.doctype.wms_wave.distribution import _delivery_window
++
++        delivery_from, delivery_to = _delivery_window(order)
+     tr = frappe.get_doc(
+         {
+             "doctype": "Transport Request",
+@@ -1357,11 +1362,13 @@ def build_transport_request(order):
+             "requesting_module": "WMS",
+             "source_doctype": "WMS Shipment Order",
+             "source_document": order.name,
+-            "segment": order.segment,
++            # the sub job decides the segment; TMS refuses a request whose segment differs from it
++            "segment": (frappe.db.get_value("Logistics Sub Job", order.get("logistics_sub_job"), "segment") if order.get("logistics_sub_job") else None) or order.segment,
+             "billing_party": order.billing_party,
+             "transport_mode": order.transport_mode,
+             "priority": "Normal" if order.priority in (None, "Normal", "High") else order.priority,
+-            "requested_pickup_from": order.expected_date,
++            "requested_delivery_from": delivery_from,
++            "requested_delivery_to": delivery_to,
+             "stops": [
+                 {"stop_id": "S1", "sequence": 1, "stop_type": "Pickup", "location": origin, "loading_required": 1},
+                 {"stop_id": "S2", "sequence": 2, "stop_type": "Delivery", "location": order.ship_to_location, "unloading_required": 1, "address": order.ship_to_address},
+diff --git a/quantbit_3pl/warehouse_management_system/doctype/wms_wave/distribution.py b/quantbit_3pl/warehouse_management_system/doctype/wms_wave/distribution.py
+new file mode 100644
+index 0000000..e571478
+--- /dev/null
++++ b/quantbit_3pl/warehouse_management_system/doctype/wms_wave/distribution.py
+@@ -0,0 +1,269 @@
++"""Send to Distribution: the picked orders of a completed wave become transport work.
++
++One Transport Request per shipment order, always with the picked quantity (never the reserved or ordered one). Pressing the button again never
++makes a second request: a draft is refreshed from the pick, a submitted one is only shown.
++"""
++from datetime import time
++
++import frappe
++from frappe import _
++from frappe.model.workflow import apply_workflow, get_transitions
++from frappe.utils import cint, flt, get_datetime, now_datetime
++
++from quantbit_3pl.warehouse_management_system.doctype.wms_shipment_order.outbound import build_transport_request
++from quantbit_3pl.warehouse_management_system.packaging import WEIGHT_TO_KG, PackageMeasureError, package_volume_cbm
++
++EPS = 1e-6
++SOURCE = "WMS Shipment Order"
++OPEN_SHIPMENTS = {"docstatus": 0}
++
++
++# ---------------------------------------------------------------- what was picked
++def picked_rows(wave):
++	"""Picked rows of the wave's finished Pick Lists."""
++	return frappe.db.sql(
++		"""SELECT p.name AS pick_list, i.item_code, i.picked_qty, i.custom_wms_stage_bin AS stage_bin, i.custom_wms_warehouse_order AS shipment_order,
++			i.custom_wms_warehouse_order_line_id AS line_id
++		FROM `tabPick List` p JOIN `tabPick List Item` i ON i.parent = p.name
++		WHERE p.custom_wms_wave = %s AND p.docstatus = 1 AND p.custom_wms_pick_status = 'Completed' AND i.picked_qty > 0
++		ORDER BY p.creation, i.idx""", wave, as_dict=True)
++
++
++def _item_measures(item_code, cache):
++	"""kg and m3 of one stock unit from the Item master, None when unknown."""
++	if item_code in cache:
++		return cache[item_code]
++	item = frappe.get_cached_doc("Item", item_code)
++	unit = (item.weight_uom or "kg").strip().lower()
++	weight = flt(item.weight_per_unit) * flt(WEIGHT_TO_KG[unit]) if flt(item.weight_per_unit) and unit in WEIGHT_TO_KG else None
++	volume = None
++	for level in item.get("custom_wms_packaging_details") or []:
++		try:
++			cbm = package_volume_cbm(level)
++		except PackageMeasureError:
++			continue
++		if cbm and flt(level.conversion_quantity) > 0:
++			volume = flt(cbm) / flt(level.conversion_quantity)
++			break
++	cache[item_code] = (weight, volume, item.get("custom_wms_temperature_class"))
++	return cache[item_code]
++
++
++def request_items(order, rows):
++	"""Transport Request lines of one order: a line per order line and stage-out bin, in the order's own unit. Returns (lines, notes)."""
++	lines = {l.order_line_id: l for l in order.order_lines}
++	merged, cache, notes, classes = {}, {}, [], set()
++	for r in rows:
++		merged.setdefault((r.line_id, r.stage_bin, r.pick_list), []).append(r)
++	out, no_weight, no_volume = [], set(), set()
++	for (line_id, stage_bin, pick_list), group in merged.items():
++		line = lines.get(line_id)
++		stock_qty = sum(flt(g.picked_qty) for g in group)
++		factor = flt(line.conversion_factor) if line and flt(line.conversion_factor) else 1
++		qty = flt(stock_qty / factor, 6)
++		item = group[0].item_code
++		unit_weight, unit_volume, temperature = _item_measures(item, cache)
++		classes.add(temperature)
++		share = qty / flt(line.qty) if line and flt(line.qty) else 0  # the order's own weight and volume, reduced to what was picked
++		weight = flt(line.gross_weight) * share if line and flt(line.gross_weight) else stock_qty * (unit_weight or 0)
++		volume = flt(line.volume) * share if line and flt(line.volume) else stock_qty * (unit_volume or 0)
++		if not weight:
++			no_weight.add(item)
++		if not volume:
++			no_volume.add(item)
++		out.append({
++			"request_line_id": line_id, "item": item, "quantity": qty, "uom": line.uom if line else frappe.get_cached_value("Item", item, "stock_uom"),
++			"gross_weight": flt(weight, 6), "net_weight": flt(flt(line.net_weight) * share, 6) if line else 0, "volume": flt(volume, 6),
++			"pickup_stop_id": "S1", "delivery_stop_id": "S2", "wms_stage_bin": stage_bin, "wms_pick_list": pick_list,
++		})
++	if no_weight:
++		notes.append(_("no weight for {0}").format(", ".join(sorted(no_weight))))
++	if no_volume:
++		notes.append(_("no volume for {0}").format(", ".join(sorted(no_volume))))
++	if len(classes) > 1:
++		notes.append(_("mixed temperatures: {0}").format(", ".join(sorted(c or _("none") for c in classes))))
++	return out, notes, (next(iter(classes)) if len(classes) == 1 else None)
++
++
++def live_request(order):
++	"""The order's request, unless it was cancelled."""
++	names = [order.transport_request] if order.transport_request else []
++	names += frappe.get_all("Transport Request", filters={"source_doctype": SOURCE, "source_document": order.name, "docstatus": ["<", 2]}, pluck="name")
++	for name in names:
++		found = frappe.db.get_value("Transport Request", name, ["name", "docstatus", "operational_status"], as_dict=True)
++		if found and found.docstatus < 2:
++			return found
++	return None
++
++
++def _blocked(order):
++	"""Why this order cannot go to transport, or None."""
++	if order.docstatus != 1:
++		return _("The order is not submitted.")
++	if order.order_type not in ("Outbound", "Return Outbound"):
++		return _("Only outbound orders are delivered.")
++	if order.operational_status in ("On Hold", "Cancelled", "Closed"):
++		return _("The order is {0}.").format(_(order.operational_status))
++	if not order.ship_to_location:
++		return _("The order has no Ship To Location.")
++	if not frappe.db.get_value("Logistics Facility", order.facility, "location"):
++		return _("Facility {0} has no location.").format(order.facility)
++	if frappe.db.exists("WMS Outbound Shipment", {"warehouse_order": order.name, "docstatus": 1}):
++		return _("The goods have already left the warehouse.")
++	return None
++
++
++# ---------------------------------------------------------------- the button
++def preview(wave):
++	"""Orders of the wave as the dialog shows them."""
++	by_order = {}
++	for r in picked_rows(wave.name):
++		by_order.setdefault(r.shipment_order, []).append(r)
++	out = []
++	for name in dict.fromkeys(l.warehouse_order for l in wave.order_lines if l.warehouse_order):
++		order = frappe.get_doc(SOURCE, name)
++		rows = by_order.get(name) or []
++		items, notes, _temp = request_items(order, rows)
++		request = live_request(order)
++		problem = None if request and request.docstatus == 1 else _blocked(order) or (None if rows else _("Nothing was picked for this order."))
++		if order.ship_to_location and not all(flt(v) for v in frappe.db.get_value("Logistics Location", order.ship_to_location, ["latitude", "longitude"]) or (0, 0)):
++			notes.append(_("{0} has no coordinates, so it cannot be routed yet").format(order.ship_to_location))
++		if order.expected_date and _delivery_window(order)[1] < now_datetime():
++			notes.append(_("the expected delivery date has passed"))
++		if request and request.docstatus == 1:
++			sent = flt(frappe.db.sql("SELECT SUM(quantity) FROM `tabTransport Request Item` WHERE parent = %s AND parenttype = 'Transport Request'", request.name)[0][0])
++			picked = sum(i["quantity"] for i in items)
++			if abs(sent - picked) > EPS:
++				notes.append(_("request has {0}, picked {1}").format(flt(sent, 3), flt(picked, 3)))
++		out.append({
++			"order": name, "customer_order_number": order.customer_order_number, "consignee": order.customer, "ship_to": order.ship_to_location,
++			"expected_date": order.expected_date, "items": len({i["item"] for i in items}), "ordered_qty": sum(flt(l.qty) for l in order.order_lines if l.line_status != "Cancelled"),
++			"picked_qty": sum(i["quantity"] for i in items), "stage_bins": sorted({i["wms_stage_bin"] for i in items if i["wms_stage_bin"]}),
++			"request": request.name if request else None, "sent": bool(request and request.docstatus == 1), "problem": problem, "notes": notes,
++		})
++	return out
++
++
++def _delivery_window(order):
++	"""An expected date without a time means any time that day."""
++	when = get_datetime(order.expected_date)
++	return (when, when.replace(hour=23, minute=59, second=59)) if when.time() == time(0) else (None, when)
++
++
++def send(wave, orders):
++	"""Send the ticked orders. Each order succeeds or fails on its own; the result says which."""
++	if wave.wave_status != "Completed":
++		frappe.throw(_("Confirm the pick of wave {0} first. Only picked goods can be sent to Distribution.").format(wave.name))
++	in_wave = {l.warehouse_order for l in wave.order_lines}
++	by_order = {}
++	for r in picked_rows(wave.name):
++		by_order.setdefault(r.shipment_order, []).append(r)
++	results = []
++	for i, name in enumerate(dict.fromkeys(orders)):
++		if name not in in_wave:
++			frappe.throw(_("Order {0} is not in wave {1}.").format(name, wave.name))
++		point = f"distribution_{i}"
++		frappe.db.savepoint(point)
++		try:
++			results.append(_send_order(name, by_order.get(name) or []))
++		except frappe.ValidationError as e:
++			frappe.db.rollback(save_point=point)
++			frappe.clear_messages()
++			results.append({"order": name, "state": "Failed", "message": frappe.utils.strip_html(str(e)) or e.__class__.__name__})
++	return results
++
++
++def _send_order(name, rows):
++	frappe.db.get_value(SOURCE, name, "name", for_update=True)  # two people pressing the button make one request
++	order = frappe.get_doc(SOURCE, name)
++	existing = live_request(order)
++	if existing and existing.docstatus == 1:
++		_link(order, existing.name)
++		return {"order": name, "state": "Already Sent", "request": existing.name, "jobs": _jobs(existing.name), "message": ""}
++	problem = _blocked(order) or (None if rows else _("Nothing was picked for this order."))
++	if problem:
++		return {"order": name, "state": "Failed", "message": problem}
++	items, notes, temperature = request_items(order, rows)
++	if existing:
++		request = frappe.get_doc("Transport Request", existing.name)
++	else:
++		order.transport_request = None  # a cancelled request does not stand in the way
++		request = build_transport_request(order)
++		if not request:
++			frappe.clear_messages()
++			frappe.throw(_("No active Transport Service Profile was found."))
++	request.set("items", items)
++	if temperature:
++		request.temperature_class = temperature
++	if notes:
++		request.special_instructions = "\n".join(x for x in (request.special_instructions, _("From the warehouse: {0}").format("; ".join(notes))) if x) if not existing else request.special_instructions
++	request.flags.ignore_permissions = True  # the warehouse user hands over; approving it still needs a transport role, see _approve
++	request.save()
++	_link(order, request.name)
++	state = _approve(request)
++	return {"order": name, "state": state, "request": request.name, "jobs": _jobs(request.name), "message": "; ".join(notes)}
++
++
++def _approve(request):
++	"""Submit through the approval workflow, with the rights of the user who pressed the button."""
++	if not frappe.has_permission("Transport Request", "read", request.name):  # a warehouse-only user: the transport team submits the draft
++		return "Waiting for Transport"
++	actions = {t.action for t in get_transitions(request)} if frappe.db.exists("Workflow", {"document_type": "Transport Request", "is_active": 1}) else None
++	if actions is None:
++		if not request.has_permission("submit"):
++			return "Waiting for Transport"
++		request.submit()
++	elif "Submit" in actions:
++		request = apply_workflow(request, "Submit")
++	elif "Send for Approval" in actions:
++		apply_workflow(request, "Send for Approval")
++		return "Pending Approval"
++	else:
++		return "Waiting for Transport"
++	return "Credit Hold" if frappe.db.get_value("Transport Request", request.name, "operational_status") == "Credit Hold" else "Sent"
++
++
++def _link(order, request):
++	frappe.db.set_value(SOURCE, order.name, {"transport_request": request, "transport_required": 1}, update_modified=False)
++	for s in frappe.get_all("WMS Outbound Shipment", filters={**OPEN_SHIPMENTS, "warehouse_order": order.name, "transport_request": ["is", "not set"]}, pluck="name"):
++		frappe.db.set_value("WMS Outbound Shipment", s, "transport_request", request)  # packed before it was sent
++
++
++def _jobs(request):
++	return frappe.get_all("Transport Job", filters={"transport_request": request, "docstatus": 1}, pluck="name")
++
++
++# ---------------------------------------------------------------- the rest of the flow (doc events, see hooks.py)
++def submit_jobs(doc, method=None):
++	"""Jobs of a request sent from a wave are ready to plan as soon as the request is approved (now, after approval or after a credit release)."""
++	if doc.docstatus != 1 or doc.source_doctype != SOURCE or not any(i.get("wms_pick_list") for i in doc.items):
++		return
++	for name in frappe.get_all("Transport Job", filters={"transport_request": doc.name, "docstatus": 0}, pluck="name"):
++		job = frappe.get_doc("Transport Job", name)
++		job.flags.ignore_permissions = True  # part of approving the request
++		job.submit()
++
++
++def trip_for_request(request):
++	"""The live trip that carries this request, if one is planned."""
++	found = frappe.db.sql(
++		"""SELECT t.name, t.vehicle, t.driver, t.transporter, t.planned_start FROM `tabTransport Trip Allocation` a
++			JOIN `tabTransport Trip` t ON t.name = a.parent JOIN `tabTransport Job` j ON j.name = a.transport_job
++			WHERE j.transport_request = %s AND t.docstatus < 2 AND IFNULL(t.trip_status, '') NOT IN ('Cancelled', 'Interrupted', 'Completed', 'Closed')
++			AND IFNULL(a.allocation_status, '') NOT IN ('Failed', 'Transferred') ORDER BY t.creation DESC LIMIT 1""", request, as_dict=True)
++	return found[0] if found else None
++
++
++def sync_trip(doc, method=None):
++	"""Keep the trip, truck and driver on the shipments that are still in the warehouse the same as on the plan."""
++	gone = method in ("on_cancel", "on_trash") or doc.get("trip_status") in ("Cancelled", "Interrupted")
++	jobs = [] if gone else [a.transport_job for a in doc.get("allocations") or [] if a.transport_job and a.allocation_status not in ("Failed", "Transferred")]
++	requests = set(frappe.get_all("Transport Job", filters={"name": ["in", jobs]}, pluck="transport_request")) - {None, ""} if jobs else set()
++	for s in frappe.get_all("WMS Outbound Shipment", filters={**OPEN_SHIPMENTS, "transport_trip": doc.name}, fields=["name", "transport_request"]):
++		if s.transport_request and s.transport_request not in requests:
++			frappe.db.set_value("WMS Outbound Shipment", s.name, {"transport_trip": None, "vehicle": None, "driver": None, "vehicle_number": None})
++	if not requests:
++		return
++	plate = frappe.db.get_value("Vehicle", doc.vehicle, "license_plate") if doc.vehicle else None
++	for s in frappe.get_all("WMS Outbound Shipment", filters={**OPEN_SHIPMENTS, "transport_request": ["in", list(requests)]}, pluck="name"):
++		frappe.db.set_value("WMS Outbound Shipment", s, {"transport_trip": doc.name, "vehicle": doc.vehicle, "driver": doc.driver, "vehicle_number": plate})
+diff --git a/quantbit_3pl/warehouse_management_system/doctype/wms_wave/wms_wave.js b/quantbit_3pl/warehouse_management_system/doctype/wms_wave/wms_wave.js
+index 048c5d9..0266f52 100644
+--- a/quantbit_3pl/warehouse_management_system/doctype/wms_wave/wms_wave.js
++++ b/quantbit_3pl/warehouse_management_system/doctype/wms_wave/wms_wave.js
+@@ -34,6 +34,12 @@ frappe.ui.form.on("WMS Wave", {
+         if (frm.doc.wave_status === "Allocated") {
+             frm.add_custom_button(__("Release & Create Pick List"), () => release_dialog(frm), __("Actions")).addClass("btn-primary");
+         }
++        if (["Released", "Picking"].includes(frm.doc.wave_status)) {
++            frm.set_intro(__("Confirm the pick on the Pick List. Then Send to Distribution appears here."), "blue");
++        }
++        if (frm.doc.wave_status === "Completed") {
++            frm.add_custom_button(__("Send to Distribution"), () => wave_distribution_dialog(frm)).addClass("btn-primary");
++        }
+     },
+ });
+ 
+@@ -135,6 +141,47 @@ function wave_orders_dialog(frm, call) {
+     search();
+ }
+ 
++// Picked orders of the wave -> transport. Shows what was picked, sends the ticked orders and then says what happened to each.
++function wave_distribution_dialog(frm) {
++    const esc = (v) => frappe.utils.escape_html(String(v ?? ""));
++    const link = (doctype, name) => frappe.utils.get_form_link(doctype, name, true);
++    frm.call({ doc: frm.doc, method: "distribution_orders", freeze: true }).then((r) => {
++        const rows = r.message || [];
++        const open = rows.filter((o) => !o.sent && !o.problem);
++        const dialog = new frappe.ui.Dialog({
++            title: __("Send to Distribution"), size: "extra-large", fields: [{ fieldtype: "HTML", fieldname: "list" }],
++            primary_action_label: open.length ? __("Send Selected Orders") : __("Close"),
++            primary_action() {
++                if (!open.length) return dialog.hide();
++                const orders = [...dialog.$wrapper.find(".dist-pick:checked")].map((c) => rows[cint($(c).data("i"))].order);
++                if (!orders.length) return frappe.show_alert({ message: __("Tick at least one order."), indicator: "orange" });
++                dialog.hide();
++                frm.call({ doc: frm.doc, method: "send_to_distribution", args: { orders }, freeze: true, freeze_message: __("Sending to Distribution...") }).then((res) => {
++                    const done = res.message || [];
++                    const color = { Sent: "green", "Already Sent": "blue", Failed: "red" };
++                    frappe.msgprint({
++                        title: __("Send to Distribution"), wide: true, indicator: done.some((d) => d.state === "Failed") ? "orange" : "green",
++                        message: `<table class="table table-bordered"><thead><tr><th>${__("Shipment Order")}</th><th>${__("Result")}</th><th>${__("Transport Request")}</th><th>${__("Transport Job")}</th><th>${__("Note")}</th></tr></thead><tbody>
++                            ${done.map((d) => `<tr><td>${esc(d.order)}</td><td><span class="indicator-pill ${color[d.state] || "orange"}">${esc(__(d.state))}</span></td><td>${d.request ? link("Transport Request", d.request) : ""}</td>
++                            <td>${(d.jobs || []).map((j) => link("Transport Job", j)).join("<br>")}</td><td>${esc(d.message)}</td></tr>`).join("")}</tbody></table>`,
++                    });
++                    frm.reload_doc();
++                });
++            },
++        });
++        const state = (o) => o.sent ? `<span class="indicator-pill blue">${__("Sent")}</span> ${link("Transport Request", o.request)}`
++            : o.problem ? `<span class="indicator-pill red">${__("Cannot be sent")}</span> ${esc(o.problem)}`
++            : `<span class="indicator-pill green">${__("Ready")}</span>${o.request ? " " + __("updates {0}", [link("Transport Request", o.request)]) : ""}`;
++        dialog.fields_dict.list.$wrapper.html(`<table class="table table-bordered"><thead><tr><th><input type="checkbox" class="dist-all" ${open.length ? "checked" : "disabled"}></th><th>${__("Shipment Order")}</th><th>${__("Consignee")}</th>
++            <th>${__("Ship To")}</th><th>${__("Expected Delivery")}</th><th class="text-right">${__("Ordered")}</th><th class="text-right">${__("Picked")}</th><th>${__("Storage Location")}</th><th>${__("Status")}</th></tr></thead><tbody>
++            ${rows.map((o, i) => `<tr><td><input type="checkbox" class="dist-pick" data-i="${i}" ${o.sent || o.problem ? "disabled" : "checked"}></td><td>${link("WMS Shipment Order", o.order)}<br><span class="text-muted">${esc(o.customer_order_number)}</span></td>
++                <td>${esc(o.consignee)}</td><td>${esc(o.ship_to)}</td><td>${o.expected_date ? frappe.datetime.str_to_user(o.expected_date) : ""}</td><td class="text-right">${format_number(o.ordered_qty)}</td>
++                <td class="text-right">${format_number(o.picked_qty)}</td><td>${o.stage_bins.map(esc).join(", ")}</td><td>${state(o)}${o.notes.length ? `<br><span class="text-muted">${o.notes.map(esc).join("; ")}</span>` : ""}</td></tr>`).join("")}</tbody></table>`);
++        dialog.$wrapper.find(".dist-all").on("change", (e) => dialog.$wrapper.find(".dist-pick:not(:disabled)").prop("checked", e.target.checked));
++        dialog.show();
++    });
++}
++
+ 
+ frappe.ui.form.on("Wave Order Line", {
+ 	warehouse_order(frm, cdt, cdn) {
+diff --git a/quantbit_3pl/warehouse_management_system/doctype/wms_wave/wms_wave.py b/quantbit_3pl/warehouse_management_system/doctype/wms_wave/wms_wave.py
+index f19138a..bd043c9 100644
+--- a/quantbit_3pl/warehouse_management_system/doctype/wms_wave/wms_wave.py
++++ b/quantbit_3pl/warehouse_management_system/doctype/wms_wave/wms_wave.py
+@@ -111,6 +111,23 @@ class WMSWave(Document):
+ 		from quantbit_3pl.warehouse_management_system.doctype.wms_shipment_order.outbound import wave_release
+ 		return wave_release(self.name, picker, pickers)
+ 
++	@frappe.whitelist()
++	def distribution_orders(self):
++		"""Orders of this wave with what was picked, for the Send to Distribution dialog."""
++		from quantbit_3pl.warehouse_management_system.doctype.wms_wave.distribution import preview
++		self.check_permission("read")
++		return preview(self)
++
++	@frappe.whitelist()
++	def send_to_distribution(self, orders):
++		"""Hand the ticked orders over to transport: one Transport Request and Job per order, with the picked quantity."""
++		from quantbit_3pl.warehouse_management_system.doctype.wms_wave.distribution import send
++		self.check_permission("write")
++		orders = frappe.parse_json(orders) or []
++		if not orders:
++			frappe.throw(_("Tick at least one order."))
++		return send(self, orders)
++
+ 
+ @frappe.whitelist()
+ def order_open_lines(warehouse_order):
+diff --git a/quantbit_3pl/warehouse_management_system/tests/__init__.py b/quantbit_3pl/warehouse_management_system/tests/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/quantbit_3pl/warehouse_management_system/tests/test_distribution.py b/quantbit_3pl/warehouse_management_system/tests/test_distribution.py
+new file mode 100644
+index 0000000..1738ed2
+--- /dev/null
++++ b/quantbit_3pl/warehouse_management_system/tests/test_distribution.py
+@@ -0,0 +1,333 @@
++"""Send to Distribution: wave -> pick -> transport request and job -> route plan -> trip -> shipment -> proof of delivery.
++
++Needs a site with warehouse data: it copies an outbound order whose item still has stock and rolls everything back. Without such an order the tests are skipped.
++"""
++from unittest.mock import patch
++
++import frappe
++from frappe.tests import IntegrationTestCase
++from frappe.utils import add_days, add_to_date, flt, get_datetime, getdate, now_datetime, nowdate
++
++from quantbit_3pl.overrides.pick_list import confirm_and_complete
++from quantbit_3pl.warehouse_management_system.doctype.wms_shipment_order.outbound import get_stock_candidates
++from quantbit_3pl.warehouse_management_system.doctype.wms_wave import distribution
++
++EXTRA_TEST_RECORD_DEPENDENCIES = []
++IGNORE_TEST_RECORD_DEPENDENCIES = []
++
++
++def order_warehouse(order):
++	"""The WMS Warehouse an order is allocated from: the one it names, else the facility's first."""
++	return order.get("warehouse") or frappe.db.get_value("WMS Warehouse", {"facility": order.facility}, "name")
++
++
++def template():
++	"""An outbound order with a ship-to, whose first item still has at least 200 free."""
++	for name in frappe.get_all("WMS Shipment Order", filters={"docstatus": 1, "order_type": "Outbound", "ship_to_location": ["is", "set"]}, order_by="creation desc", limit=80, pluck="name"):
++		o = frappe.get_doc("WMS Shipment Order", name)
++		line = o.order_lines[0]
++		if frappe.db.get_value("Logistics Facility", o.facility, "location") in (None, "", o.ship_to_location):
++			continue
++		free = sum(flt(c.free) for c in get_stock_candidates(line.item, order_warehouse(o), o.inventory_owner))
++		if free >= 200:
++			return o
++	return None
++
++
++class TestDistribution(IntegrationTestCase):
++	@classmethod
++	def setUpClass(cls):
++		super().setUpClass()
++		frappe.set_user("Administrator")
++		cls.source = template()
++
++	def setUp(self):
++		if not self.source:
++			self.skipTest("no outbound order with free stock on this site")
++		self._commit = patch.object(frappe.db, "commit", lambda *a, **k: None)
++		self._commit.start()
++		origin = frappe.db.get_value("Logistics Facility", self.source.facility, "location")
++		frappe.db.set_value("Logistics Location", origin, {"latitude": 23.60, "longitude": 58.20})
++		frappe.db.set_value("Logistics Location", self.source.ship_to_location, {"latitude": 23.70, "longitude": 58.05})
++		frappe.db.set_value("Customer", self.source.customer, "tms_allow_consolidated_trip", 1)  # else every order needs its own truck
++		frappe.db.set_single_value("Transport Settings", "allow_multi_job_trip", 1)
++		frappe.db.set_single_value("Transport Settings", "require_transport_request_approval", 0)
++
++	def tearDown(self):
++		frappe.set_user("Administrator")
++		self._commit.stop()
++		frappe.db.rollback()
++		frappe.clear_cache()
++
++	# ---- helpers
++	def order(self, qty, hours=26):
++		o = frappe.copy_doc(self.source)
++		o.expected_date = add_to_date(now_datetime(), hours=hours)
++		for f in ("transport_request", "actual_date", "customer_order_number", "external_reference"):
++			o.set(f, None)
++		o.set("order_lines", o.order_lines[:1])
++		line = o.order_lines[0]
++		line.update({"qty": qty, "stock_qty": qty, "conversion_factor": 1, "batch_no": None, "pallet_id": None, "line_status": "Open", "gross_weight": qty * 0.5, "net_weight": qty * 0.5, "volume": qty * 0.005})
++		for f in ("allocated_qty", "picked_qty", "short_qty", "dispatched_qty", "received_qty"):
++			line.set(f, 0)
++		o.operational_status = "Draft"
++		o.insert()
++		o.submit()
++		return o
++
++	def wave(self, *orders, pick=None):
++		"""A completed wave of these orders. pick: quantity really found, by order name."""
++		w = frappe.get_doc({"doctype": "WMS Wave", "facility": orders[0].facility, "inventory_owner": orders[0].inventory_owner, "wave_type": "Manual", "wave_date": nowdate(), "allocation_method": "By Picking Rule"}).insert()
++		w.add_orders([o.name for o in orders])
++		w.reload()
++		w.allocate()
++		w.reload()
++		pl = w.release()
++		self.pick_list = pl
++		left, rows = dict(pick or {}), []
++		for r in frappe.get_doc("Pick List", pl).locations:
++			qty = min(r.qty, left[r.custom_wms_warehouse_order]) if r.custom_wms_warehouse_order in left else r.qty
++			if r.custom_wms_warehouse_order in left:
++				left[r.custom_wms_warehouse_order] -= qty
++			rows.append({"row": r.name, "picked_qty": qty})
++		confirm_and_complete(pl, rows)
++		w.reload()
++		return w
++
++	def sent(self, wave, *orders):
++		out = wave.send_to_distribution(frappe.as_json([o.name for o in orders]))
++		self.assertEqual({r["state"] for r in out}, {"Sent"}, out)
++		return out
++
++	# ---- the button
++	def test_one_request_and_ready_job_per_order(self):
++		a, b = self.order(40), self.order(60, hours=30)
++		w = self.wave(a, b)
++		self.assertEqual(w.wave_status, "Completed")
++		out = self.sent(w, a, b)
++		self.assertEqual(len({r["request"] for r in out}), 2)
++		for o, qty, r in ((a, 40, out[0]), (b, 60, out[1])):
++			req = frappe.get_doc("Transport Request", r["request"])
++			self.assertEqual((req.docstatus, req.source_document, req.customer), (1, o.name, o.customer))
++			self.assertEqual(sum(i.quantity for i in req.items), qty)
++			self.assertAlmostEqual(sum(i.gross_weight for i in req.items), qty * 0.5, places=3)
++			self.assertTrue(all(i.wms_stage_bin and i.wms_pick_list == self.pick_list for i in req.items))
++			self.assertEqual(get_datetime(req.requested_delivery_to), get_datetime(o.expected_date))
++			self.assertFalse(req.requested_pickup_from)
++			self.assertEqual(req.stops[-1].location, o.ship_to_location)
++			self.assertEqual(frappe.db.get_value("WMS Shipment Order", o.name, "transport_request"), req.name)
++			self.assertEqual(len(r["jobs"]), 1)
++			self.assertEqual(frappe.db.get_value("Transport Job", r["jobs"][0], "docstatus"), 1)
++
++	def test_short_pick_sends_what_was_picked(self):
++		a = self.order(50)
++		w = self.wave(a, pick={a.name: 30})
++		picked = sum(flt(r.picked_qty) for r in distribution.picked_rows(w.name)) if w.wave_status == "Completed" else None
++		if picked is None:
++			self.skipTest("the short quantity was reallocated and is still being picked")
++		out = self.sent(w, a)
++		req = frappe.get_doc("Transport Request", out[0]["request"])
++		self.assertEqual(sum(i.quantity for i in req.items), picked)
++		self.assertAlmostEqual(sum(i.gross_weight for i in req.items), picked * 0.5, places=3)
++
++	def test_pressing_twice_makes_one_request(self):
++		a = self.order(20)
++		w = self.wave(a)
++		first = self.sent(w, a)[0]
++		again = w.send_to_distribution([a.name])[0]
++		self.assertEqual((again["state"], again["request"], again["jobs"]), ("Already Sent", first["request"], first["jobs"]))
++		self.assertEqual(frappe.db.count("Transport Request", {"source_document": a.name, "docstatus": ["<", 2]}), 1)
++		self.assertTrue(w.distribution_orders()[0]["sent"])
++
++	def test_existing_draft_is_updated_not_duplicated(self):
++		a = self.order(20)
++		w = self.wave(a)
++		draft = distribution.build_transport_request(frappe.get_doc("WMS Shipment Order", a.name))
++		draft.items[0].quantity = 999
++		draft.insert()
++		out = self.sent(w, a)
++		self.assertEqual(out[0]["request"], draft.name)
++		self.assertEqual(sum(i.quantity for i in frappe.get_doc("Transport Request", draft.name).items), 20)
++
++	def test_not_before_the_pick_is_confirmed(self):
++		a = self.order(20)
++		w = frappe.get_doc({"doctype": "WMS Wave", "facility": a.facility, "inventory_owner": a.inventory_owner, "wave_type": "Manual", "wave_date": nowdate(), "allocation_method": "By Picking Rule"}).insert()
++		w.add_orders([a.name])
++		w.reload()
++		w.allocate()
++		w.reload()
++		w.release()
++		w.reload()
++		self.assertRaises(frappe.ValidationError, w.send_to_distribution, [a.name])
++		self.assertFalse(frappe.db.exists("Transport Request", {"source_document": a.name}))
++
++	def test_one_bad_order_does_not_stop_the_others(self):
++		a, b = self.order(20), self.order(25)
++		w = self.wave(a, b)
++		frappe.db.set_value("WMS Shipment Order", a.name, "ship_to_location", None)
++		out = {r["order"]: r for r in w.send_to_distribution([a.name, b.name])}
++		self.assertEqual((out[a.name]["state"], out[b.name]["state"]), ("Failed", "Sent"))
++		self.assertIn("Ship To", out[a.name]["message"])
++		self.assertFalse(frappe.db.exists("Transport Request", {"source_document": a.name}))
++
++	def test_order_of_another_wave_is_refused(self):
++		a, b = self.order(20), self.order(20)
++		w = self.wave(a)
++		self.assertRaises(frappe.ValidationError, w.send_to_distribution, [b.name])
++
++	def test_segment_comes_from_the_sub_job(self):
++		a = self.order(20)
++		w = self.wave(a)
++		sub = frappe.db.get_value("WMS Shipment Order", a.name, "logistics_sub_job")
++		if not sub:
++			self.skipTest("the order has no sub job")
++		out = self.sent(w, a)
++		self.assertEqual(frappe.db.get_value("Transport Request", out[0]["request"], "segment"), frappe.db.get_value("Logistics Sub Job", sub, "segment"))
++
++	def test_approval_setting_is_respected(self):
++		frappe.db.set_single_value("Transport Settings", "require_transport_request_approval", 1)
++		a = self.order(20)
++		w = self.wave(a)
++		out = w.send_to_distribution([a.name])[0]
++		self.assertEqual((out["state"], out["jobs"]), ("Pending Approval", []))
++		self.assertEqual(frappe.db.get_value("Transport Request", out["request"], "docstatus"), 0)
++
++	def as_user(self, *roles):
++		user = frappe.get_doc({"doctype": "User", "email": "dist-test@example.com", "first_name": "Dist", "send_welcome_email": 0, "roles": [{"role": r} for r in roles]}).insert(ignore_permissions=True)
++		frappe.set_user(user.name)
++
++	def test_warehouse_user_hands_over_and_transport_confirms(self):
++		a = self.order(20)
++		w = self.wave(a)
++		self.as_user("Dispatch Supervisor")
++		w = frappe.get_doc("WMS Wave", w.name)
++		self.assertTrue(w.distribution_orders()[0]["picked_qty"])
++		out = w.send_to_distribution([a.name])[0]
++		self.assertEqual((out["state"], out["jobs"]), ("Waiting for Transport", []), out)
++		frappe.set_user("Administrator")
++		from frappe.model.workflow import apply_workflow
++
++		apply_workflow(frappe.get_doc("Transport Request", out["request"]), "Submit")
++		self.assertEqual(len(distribution._jobs(out["request"])), 1)
++
++	def test_warehouse_user_with_transport_role_sends_in_one_step(self):
++		a = self.order(20)
++		w = self.wave(a)
++		self.as_user("Dispatch Supervisor", "Transport Request User")
++		out = frappe.get_doc("WMS Wave", w.name).send_to_distribution([a.name])[0]
++		self.assertEqual((out["state"], len(out["jobs"])), ("Sent", 1), out)
++
++	def test_portal_user_cannot_send(self):
++		a = self.order(20)
++		w = self.wave(a)
++		self.as_user("Customer Portal User")
++		self.assertRaises(frappe.PermissionError, frappe.get_doc("WMS Wave", w.name).send_to_distribution, [a.name])
++
++	# ---- the whole way
++	def resources(self, company):
++		from quantbit_3pl.ils_tms.tests import world
++
++		vtype = world.make("Transport Vehicle Type", vehicle_type_code="DIST-T", vehicle_type_name="Distribution Test 5T", vehicle_category="Truck", maximum_weight=5000, maximum_volume=30, active=1)
++		if not frappe.db.exists("UOM", "Litre"):
++			world.make("UOM", uom_name="Litre")
++		for code in ("VEH-REG", "INSURANCE", "DRV-LICENCE"):
++			world.get_or_make("Logistics Document Type", code, document_type_code=code, document_type_name=code, active=1, document_category="Compliance")
++		far = add_days(nowdate(), 200)
++		vehicle = world.make("Vehicle", license_plate="DIST-TEST-1", make="Tata", model="T5", last_odometer=1000, fuel_type="Diesel", uom="Litre", company=company, tms_company=company,
++			tms_vehicle_type=vtype.name, tms_ownership="Own", tms_active=1, tms_current_status="Available", tms_maximum_weight=5000, tms_maximum_volume=30,
++			tms_documents=[{"document_type": "VEH-REG", "document_number": "R", "expiry_date": far}, {"document_type": "INSURANCE", "document_number": "I", "expiry_date": far}])
++		driver = world.make("Driver", full_name="Distribution Test Driver", status="Active", tms_driver_type="Freelance", license_number="DIST-DL", expiry_date=far,
++			tms_documents=[{"document_type": "DRV-LICENCE", "document_number": "D", "expiry_date": far}])
++		return vehicle, driver
++
++	def planned_trip(self, wave, *orders):
++		from quantbit_routing_optimization import api
++
++		jobs = [j for r in self.sent(wave, *orders) for j in r["jobs"]]
++		company = orders[0].company
++		vehicle, driver = self.resources(company)
++		day = getdate(orders[0].expected_date)
++		run = frappe.get_doc({"doctype": "Route Plan Run", "plan_date": day, "company": company, "adapter": "TMS", "plan_start": f"{day} 00:30:00", "objective": "Minimise Distance",
++			"depot_location": frappe.db.get_value("Logistics Facility", orders[0].facility, "location")})
++		run.insert()
++		api.load_jobs(run.name)
++		run.reload()
++		self.assertLessEqual(set(jobs), {r.transport_job for r in run.jobs}, "the planner's Load Open Jobs must find the jobs that were sent")
++		run.set("jobs", [r for r in run.jobs if r.transport_job in jobs])
++		from quantbit_routing_optimization.adapters.registry import get_adapter
++
++		run.set("vehicles", [])
++		run.append("vehicles", get_adapter("TMS").vehicle_row(vehicle.name, run, driver=driver.name))
++		run.save()
++		api.solve_plan(run.name)
++		run.reload()
++		self.assertEqual(run.status, "Solved")
++		if frappe.flags.show_plan:
++			print(run.as_json())
++		made = api.accept_plan(run.name)
++		self.assertEqual(len(made), 1)
++		return frappe.get_doc("Transport Trip", made[0][1]), jobs
++
++	def packed_shipment(self, order):
++		from quantbit_3pl.warehouse_management_system.doctype.wms_outbound_shipment.dispatch import make_outbound_shipment
++		from quantbit_3pl.warehouse_management_system.doctype.wms_packing_list.packing import close_packing, make_packing_lists
++
++		name = next(n for n in make_packing_lists(self.pick_list) if frappe.db.get_value("WMS Packing List", n, "warehouse_order") == order.name)
++		frappe.db.set_value("WMS Packing List Item", {"parent": name}, "scan_verified", 1)
++		self.assertEqual(close_packing(name)["packing_status"], "Packed")
++		return frappe.get_doc("WMS Outbound Shipment", make_outbound_shipment(name))
++
++	def dispatched(self, shipment):
++		from quantbit_3pl.warehouse_management_system.doctype.wms_outbound_shipment.dispatch import dispatch_shipment, scan_hu, start_loading
++
++		start_loading(shipment.name)
++		for package in {i.package_no for i in shipment.items}:
++			scan_hu(shipment.name, package)
++		frappe.db.set_value("WMS Outbound Shipment", shipment.name, {"seal_number": "SEAL-1", "seal_evidence": "/files/seal.jpg"})
++		dispatch_shipment(shipment.name)
++
++	def deliver(self, trip, job, status):
++		drop = next(s for s in trip.stops if s.transport_job == job and s.stop_type == "Delivery")
++		pod = frappe.get_doc({"doctype": "Proof of Delivery", "transport_job": job, "trip": trip.name, "trip_stop_id": drop.trip_stop_id, "delivery_location": drop.location, "delivery_datetime": now_datetime(),
++			"delivery_status": status, "captured_by": "Office", "received_by_name": "Test Receiver", "latitude": 23.70, "longitude": 58.05, "remarks": "test"})
++		if status in ("Refused", "Failed"):
++			for f in ("failure_reason", "refusal_reason", "exception_reason"):
++				if pod.meta.has_field(f) and pod.meta.get_field(f).fieldtype in ("Data", "Small Text", "Text"):
++					pod.set(f, "Outlet closed")
++		pod.insert()
++		pod.submit()
++		return pod
++
++	def test_wave_to_delivery(self):
++		a, b = self.order(40), self.order(60, hours=27)
++		w = self.wave(a, b)
++		early = self.packed_shipment(a)  # packed before planning
++		trip, jobs = self.planned_trip(w, a, b)
++		self.assertEqual({x.transport_job for x in trip.allocations}, set(jobs))
++		late = self.packed_shipment(b)  # packed after planning
++		for s in (early.name, late.name):
++			self.assertEqual(frappe.db.get_value("WMS Outbound Shipment", s, ["transport_trip", "vehicle", "driver"]), (trip.name, trip.vehicle, trip.driver))
++		trip.reload()
++		trip.submit()
++		self.assertEqual(frappe.db.get_value("Transport Trip", trip.name, "trip_status"), "Dispatched")
++		for s in (early, late):
++			self.dispatched(s)
++			self.assertEqual(frappe.db.get_value("WMS Outbound Shipment", s.name, "shipment_status"), "Dispatched")
++		job_a, job_b = (frappe.db.get_value("Transport Job", {"transport_request": frappe.db.get_value("WMS Shipment Order", o.name, "transport_request")}, "name") for o in (a, b))
++		self.deliver(trip, job_a, "Delivered in Full")
++		self.assertEqual(frappe.db.get_value("WMS Outbound Shipment", early.name, "shipment_status"), "Delivered")
++		self.assertEqual(frappe.db.get_value("WMS Outbound Shipment", late.name, "shipment_status"), "Dispatched", "the other order is still on the road")
++		with patch("quantbit_3pl.warehouse_management_system.doctype.wms_outbound_shipment.dispatch.raise_wms_exception_issue") as told:
++			self.deliver(trip, job_b, "Refused")
++		self.assertTrue(told.called)
++		self.assertEqual(frappe.db.get_value("WMS Outbound Shipment", late.name, "shipment_status"), "Dispatched")
++
++	def test_cancelled_trip_leaves_the_shipment(self):
++		a = self.order(40)
++		w = self.wave(a)
++		trip, _jobs = self.planned_trip(w, a)
++		shipment = self.packed_shipment(a)
++		self.assertEqual(shipment.transport_trip, trip.name)
++		trip.reload()
++		trip.delete()
++		self.assertFalse(frappe.db.get_value("WMS Outbound Shipment", shipment.name, "transport_trip"))

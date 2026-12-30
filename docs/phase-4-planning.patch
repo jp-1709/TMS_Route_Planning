@@ -1,0 +1,1889 @@
+diff --git a/quantbit_routing_optimization/adapters/base.py b/quantbit_routing_optimization/adapters/base.py
+index b0b74df..1585b91 100644
+--- a/quantbit_routing_optimization/adapters/base.py
++++ b/quantbit_routing_optimization/adapters/base.py
+@@ -1,5 +1,6 @@
+ """An adapter connects the generic planner to one host app: where jobs and vehicles come from, and what an accepted plan creates."""
+ import frappe
++from frappe.utils import flt
+ 
+ 
+ class Adapter:
+@@ -43,6 +44,14 @@ class Adapter:
+ 		"""Drivers who can be chosen now, as (name, description, has_warning)."""
+ 		return []
+ 
++	def absolute_limits(self, v) -> tuple[float, float]:
++		"""Weight and volume no reason can go beyond (0 = no limit)."""
++		return flt(v.capacity_weight), flt(v.capacity_volume)
++
++	def release(self, run, reason) -> list[str]:
++		"""Take back what accept() created. Returns the names. Throws when it is too late."""
++		frappe.throw(f"The {self.name} adapter cannot take back an accepted plan.")
++
+ 	def accept(self, run) -> list[tuple[str, str]]:
+ 		"""Create the host documents for a solved plan. Returns [(doctype, name)]."""
+ 		frappe.throw(f"The {self.name} adapter cannot create documents from a plan.")
+diff --git a/quantbit_routing_optimization/adapters/tms.py b/quantbit_routing_optimization/adapters/tms.py
+index 6e6c372..3e62193 100644
+--- a/quantbit_routing_optimization/adapters/tms.py
++++ b/quantbit_routing_optimization/adapters/tms.py
+@@ -13,6 +13,7 @@ PICKUP, DELIVERY = "Pickup", "Delivery"
+ DROPS = ("Delivery", "Container Drop", "Empty Return")
+ S12_SKIP = ("Completed", "Closed", "Cancelled", "Interrupted")  # statuses that no longer hold a vehicle or driver (S12)
+ BAD_VEHICLE_STATUS = ("In Maintenance", "Out of Service", "Blocked", "Disposed")
++COLD_BELOW = 15  # goods that must stay below this (Celsius) need a temperature-controlled truck
+ BAD_DRIVER_STATUS = ("Off Duty", "On Leave", "Blocked")
+ 
+ 
+@@ -95,6 +96,11 @@ class TMSAdapter(Adapter):
+ 			dated = frappe.get_all("Transport Job", filters={**filters, "planned_delivery": ["between", ["1900-01-01", getdate(run.plan_date)]]}, pluck="name", limit=0)
+ 			undated = frappe.get_all("Transport Job", filters={**filters, "planned_delivery": ["is", "not set"], "job_date": ["<=", run.plan_date]}, pluck="name", limit=0)
+ 			due = dated + undated
++			if run.get("plan_type"):
++				own = frappe.db.get_value("Route Plan Type", run.plan_type, ["customer", "warehouse"], as_dict=True)
++				only = {k: v for k, v in (("customer", own.customer), ("origin", own.warehouse)) if v}
++				if only and due:
++					due = frappe.get_all("Transport Job", filters={**only, "name": ["in", due]}, pluck="name", limit=0)
+ 			filters = {"name": ["in", due or [""]]}
+ 		out = []
+ 		# Newest delivery first, so the plan day's own orders are never crowded out by old jobs nobody closed.
+@@ -275,11 +281,31 @@ class TMSAdapter(Adapter):
+ 			refs = [r.transport_job for r in run.jobs if r.transport_job]
+ 			classes = run.flags.tms_temp_classes = set(frappe.get_all("Transport Job", filters={"name": ["in", refs or [""]], "temperature_class": ["is", "set"]}, pluck="temperature_class"))
+ 		provides |= {f"temp:{tc}" for tc in classes if self._temp_ok(vdoc, tc)}
++		if run.get("temperature_rule"):
++			provides |= {f"temp:{tc}" for tc in self._item_classes(run) if self._temp_ok(vdoc, tc)}
++			if vdoc.get("tms_temperature_controlled") or vdoc.get("tms_compartments"):
++				provides.add("cold")
++			if len(vdoc.get("tms_compartments") or []) > 1:
++				provides.add("compartments")
++		provides |= {f"permit:{d.document_type}" for d in vdoc.get("tms_documents") or [] if d.document_type and d.status != "Rejected" and not (d.expiry_date and getdate(d.expiry_date) < getdate(start))}
+ 		if gap[1] - gap[0] < end - start:
+ 			notes.append(_("Available {0} to {1} (other trips booked).").format(gap[0].strftime("%H:%M"), gap[1].strftime("%H:%M")))
+ 		return {"shift_start": gap[0], "shift_end": gap[1], "max_route_minutes": limit or 0, "provides": provides,
+ 			"specs": {"weight": flt(vt.get("maximum_weight")), "length": flt(vt.get("length")), "height": flt(vt.get("height"))}, "note": " ".join(notes)}
+ 
++	def _item_classes(self, run, job=None):
++		"""Temperature classes of the goods on the plan's jobs, or of one job. An order that mixes classes has none of its own, so its items tell."""
++		known = run.flags.get("tms_item_classes")
++		if known is None:
++			known = run.flags.tms_item_classes = {}
++			names = [r.transport_job for r in run.jobs if r.transport_job]
++			for name, tc in frappe.db.sql("""select j.name, coalesce(nullif(j.temperature_class, ''), nullif(x.custom_wms_temperature_class, '')) from `tabTransport Job` j
++				left join `tabTransport Request Item` i on i.parent = j.transport_request and i.parenttype = 'Transport Request' left join `tabItem` x on x.name = i.item
++				where j.name in %s""", (names or [""],)):
++				if tc:
++					known.setdefault(name, set()).add(tc)
++		return known.get(job, set()) if job else {tc for classes in known.values() for tc in classes}
++
+ 	def job_constraints(self, run, row):
+ 		if not row.transport_job:
+ 			return {}
+@@ -297,6 +323,15 @@ class TMSAdapter(Adapter):
+ 		if j.temperature_class:
+ 			out["needs"].add(f"temp:{j.temperature_class}")
+ 			out["temp_class"] = j.temperature_class
++		if run.get("temperature_rule"):
++			classes = self._item_classes(run, row.transport_job)
++			cold = [tc for tc in classes if flt(frappe.db.get_value("Temperature Class", tc, "max_temp_celsius")) < COLD_BELOW]
++			if run.temperature_rule == "Compartment per Class" and len(classes) > 1:
++				out["needs"] |= {f"temp:{tc}" for tc in classes} | {"compartments"}
++			elif cold:
++				out["needs"].add("cold")
++			if len(classes) > 1:
++				out["remarks"] = [_("Mixed temperatures: {0}.").format(", ".join(sorted(classes)))]
+ 		# S21 is a dispatch gate: it cannot change the plan, but the planner should know before the trip is made.
+ 		req = frappe.db.get_value("Transport Request", j.transport_request, ["transit_permit_number", "route"], as_dict=True) if j.transport_request else None
+ 		if req and not req.transit_permit_number and (req.route or j.route) and frappe.db.get_value("Transport Route", req.route or j.route, "cross_border"):
+@@ -305,10 +340,13 @@ class TMSAdapter(Adapter):
+ 		locations = {j.destination} | set(frappe.get_all("Transport Request Stop", filters={"parent": j.transport_request, "stop_type": ["in", DROPS]}, pluck="location") if j.transport_request else [])
+ 		enforce = _tset("tms_outlet_access_enforcement", "Block") != "Warn"
+ 		allowed, limits = None, {}
++		check_permits = run.get("check_permits") in (None, 1, "1", True)
+ 		for loc in filter(None, locations):
+-			L = frappe.db.get_value("Logistics Location", loc, ["tms_access_time_from", "tms_access_time_to", "tms_working_days", "tms_closed_days", "tms_max_vehicle_length", "tms_max_vehicle_height", "tms_max_vehicle_weight"], as_dict=True)
++			L = frappe.db.get_value("Logistics Location", loc, ["tms_access_time_from", "tms_access_time_to", "tms_working_days", "tms_closed_days", "tms_max_vehicle_length", "tms_max_vehicle_height", "tms_max_vehicle_weight", "tms_required_permit"], as_dict=True)
+ 			if not L:
+ 				continue
++			if L.tms_required_permit and check_permits:
++				out["needs"].add(f"permit:{L.tms_required_permit}")
+ 			types = set(frappe.get_all("Transport Allowed Vehicle Type", filters={"parent": loc, "parenttype": "Logistics Location"}, pluck="vehicle_type"))
+ 			if types:
+ 				allowed = types if allowed is None else allowed & types
+@@ -389,6 +427,30 @@ class TMSAdapter(Adapter):
+ 			frappe.throw(_("Re-sequencing trip {0} was refused: {1}").format(trip.name, frappe.utils.strip_html(str(e)) or e.__class__.__name__))
+ 		return trip
+ 
++	def absolute_limits(self, v):
++		"""The most a vehicle may carry whatever the reason (S11): its payload, and its volume with the tolerance of Transport Settings."""
++		from quantbit_3pl.ils_tms.settings import setting
++		tolerance = flt(setting("capacity_tolerance_percent", 0)) if cint(setting("allow_vehicle_overbooking", 0)) else 0
++		return flt(v.capacity_weight), flt(v.capacity_volume) * (1 + tolerance / 100)
++
++	def release(self, run, reason):
++		"""Take back the draft trips this plan made. Refused as soon as one of them has started. A trip that existed before the plan stays."""
++		keep = {v.existing_trip for v in run.vehicles if v.existing_trip}
++		trips = [frappe.get_doc("Transport Trip", n, for_update=True) for n in frappe.get_all("Transport Trip", filters={"route_plan_run": run.name, "docstatus": ["<", 2]}, pluck="name", order_by="name")]
++		trips = [t for t in trips if t.trip_status != "Cancelled"]
++		for t in trips:
++			if t.docstatus or t.trip_status not in (None, "", "Draft", "Planned"):
++				frappe.throw(_("Trip {0} is {1} already, so the plan cannot be changed any more.").format(t.name, t.trip_status))
++		gone = []
++		for t in trips:
++			if t.name in keep:
++				continue
++			t.db_set("trip_status", "Cancelled")
++			t.run_method("on_update")  # the job and the warehouse shipment let go of the trip
++			t.add_comment("Comment", _("Taken back with route plan {0}: {1}").format(run.name, frappe.utils.escape_html(reason)))
++			gone.append(t.name)
++		return gone
++
+ 	def accept(self, run):
+ 		"""One draft Transport Trip per vehicle. A vehicle tied to a draft trip gets that trip re-sequenced instead. Returns [(doctype, name, what)]."""
+ 		by_vehicle: dict[str, list] = {}
+diff --git a/quantbit_routing_optimization/api.py b/quantbit_routing_optimization/api.py
+index 89ccc6a..36caeef 100644
+--- a/quantbit_routing_optimization/api.py
++++ b/quantbit_routing_optimization/api.py
+@@ -2,7 +2,7 @@ import frappe
+ from frappe import _
+ from frappe.utils import cint, flt, get_datetime
+ 
+-from quantbit_routing_optimization import planner
++from quantbit_routing_optimization import layout, planner
+ from quantbit_routing_optimization.adapters.registry import available_adapters, get_adapter
+ 
+ INLINE_LIMIT = 40  # plans up to this many jobs solve while the user waits; bigger ones go to the long queue
+@@ -200,8 +200,8 @@ def load_vehicles(name):
+ def solve_plan(name):
+ 	run = frappe.get_doc("Route Plan Run", name)
+ 	run.check_permission("write")
+-	if run.status == "Accepted":
+-		frappe.throw(_("This plan is already accepted."))
++	if run.status in ("Accepted", "Cancelled"):
++		frappe.throw(_("This plan is {0} and is locked.").format(_(run.status)))
+ 	if len(run.jobs) <= INLINE_LIMIT:
+ 		planner.run_plan(name)
+ 		return {"queued": 0}
+@@ -211,11 +211,13 @@ def solve_plan(name):
+ 
+ 
+ @frappe.whitelist()
+-def accept_plan(name):
+-	run = frappe.get_doc("Route Plan Run", name)
+-	run.check_permission("write")
++def accept_plan(name, modified=None):
++	run = _open(name, modified)
+ 	if run.status != "Solved":
+ 		frappe.throw(_("Only a solved plan can be accepted."))
++	if not run.results:
++		frappe.throw(_("The plan has no trips yet."))
++	layout.refuse_overloads(run)
+ 	made = get_adapter(run.adapter).accept(run)
+ 	run.status = "Accepted"
+ 	run.created_documents = "\n".join(f"{dt}: {n} ({what})" for dt, n, what in made)
+@@ -224,6 +226,100 @@ def accept_plan(name):
+ 	return made
+ 
+ 
++# ---- the planner's own changes -------------------------------------------------
++
++def _open(name, modified=None):
++	"""The plan, locked until this request ends. `modified` is what the caller last saw."""
++	run = frappe.get_doc("Route Plan Run", name, for_update=True)
++	run.check_permission("write" if not _may_manage() else "read")
++	if modified and get_datetime(run.modified) != get_datetime(modified):
++		frappe.throw(_("Someone else changed this plan after you opened it. Open it again."), frappe.TimestampMismatchError)
++	if run.status == "Solving":
++		frappe.throw(_("The optimizer is still working on this plan."))
++	return run
++
++
++def _may_manage():
++	"""Roles that may allow an overload, and reopen or cancel an accepted plan."""
++	return bool({r.strip() for r in (frappe.db.get_single_value("Routing Settings", "plan_manager_roles") or "").splitlines() if r.strip()} & set(frappe.get_roles()))
++
++
++def _managers_only(what):
++	if not _may_manage():
++		frappe.throw(_("Your role may not {0}. The roles that may are listed in Routing Settings.").format(what), frappe.PermissionError)
++
++
++def _reason(text):
++	text = (text or "").strip()
++	if not text:
++		frappe.throw(_("Enter a reason."))
++	return text
++
++
++@frappe.whitelist()
++def plan_side(name):
++	"""What the plan board shows beside the plan: what this user may do, and what was logged with a reason."""
++	frappe.has_permission("Route Plan Run", "read", name, throw=True)
++	log = frappe.get_all("Comment", filters={"reference_doctype": "Route Plan Run", "reference_name": name, "comment_type": "Comment"}, fields=["creation", "comment_email", "content"], order_by="creation desc", limit=50)
++	return {"manage": _may_manage(), "log": [{"at": str(c.creation)[:19], "by": c.comment_email, "text": frappe.utils.strip_html(c.content or "")} for c in log]}
++
++
++@frappe.whitelist(methods=["POST"])
++def save_layout(name, trips, modified=None):
++	"""Store the plan as the planner arranged it: [{vehicle, stops: [{orders: [job], locked}]}]. Jobs that are on no stop become unassigned."""
++	run = _open(name, modified)
++	if run.status not in ("Draft", "Solved", "Failed"):
++		frappe.throw(_("This plan is {0} and is locked.").format(_(run.status)))
++	layout.save(run, trips)
++	return {"overloads": layout.overloads(run), "notes": run.error_log}
++
++
++@frappe.whitelist(methods=["POST"])
++def allow_overload(name, vehicle, reason, modified=None):
++	"""An authorized person allows one vehicle to be loaded above the plan's limit, never above what the vehicle may carry."""
++	_managers_only(_("allow a load above the limit"))
++	run, reason = _open(name, modified), _reason(reason)
++	if run.status != "Solved":
++		frappe.throw(_("This plan is {0} and is locked.").format(_(run.status)))
++	over = layout.overloads(run).get(vehicle)
++	if not over:
++		frappe.throw(_("Vehicle {0} is not above the load limit of this plan.").format(vehicle))
++	if over["never"]:
++		frappe.throw(_("Vehicle {0} carries {1}. That is more than the vehicle may carry, so no reason can allow it. Move jobs to another vehicle.").format(vehicle, over["text"]))
++	row = next(v for v in run.vehicles if v.vehicle == vehicle)
++	row.overload_reason, row.overload_by = reason, frappe.session.user
++	run.save(ignore_permissions=True)
++	run.add_comment("Comment", _("Load above the limit allowed on {0} ({1}): {2}").format(vehicle, over["text"], frappe.utils.escape_html(reason)))
++
++
++@frappe.whitelist(methods=["POST"])
++def reopen_plan(name, reason, modified=None):
++	"""Back from Accepted to Solved. The draft trips it made are cancelled; accepting again makes new ones."""
++	_managers_only(_("reopen a plan"))
++	run, reason = _open(name, modified), _reason(reason)
++	if run.status != "Accepted":
++		frappe.throw(_("Only an accepted plan can be reopened."))
++	gone = get_adapter(run.adapter).release(run, reason)
++	run.status, run.created_documents = "Solved", None
++	run.save(ignore_permissions=True)
++	run.add_comment("Comment", _("Reopened: {0}. Trips cancelled: {1}").format(frappe.utils.escape_html(reason), ", ".join(gone) or "-"))
++
++
++@frappe.whitelist(methods=["POST"])
++def cancel_plan(name, reason, modified=None):
++	"""Close the plan for good. Its jobs are free for another plan."""
++	run, reason = _open(name, modified), _reason(reason)
++	if run.status == "Cancelled":
++		frappe.throw(_("This plan was cancelled. Make a new plan."))
++	gone = []
++	if run.status == "Accepted":
++		_managers_only(_("cancel an accepted plan"))
++		gone = get_adapter(run.adapter).release(run, reason)
++	run.status, run.cancel_reason = "Cancelled", reason
++	run.save(ignore_permissions=True)
++	run.add_comment("Comment", _("Cancelled: {0}. Trips cancelled: {1}").format(frappe.utils.escape_html(reason), ", ".join(gone) or "-"))
++
++
+ @frappe.whitelist()
+ def refresh_eta(trip=None):
+ 	"""Entry point for live-traffic ETA. Does nothing until a traffic provider is registered and switched on in Routing Settings."""
+@@ -257,6 +353,7 @@ def board(name):
+ 	for r in sorted(run.results, key=lambda x: (x.vehicle or "", x.sequence or 0)):
+ 		by_vehicle.setdefault(r.vehicle, []).append(r)
+ 	total_ex = 0
++	over = layout.overloads(run)
+ 	for veh, stops in by_vehicle.items():
+ 		vr = veh_rows.get(veh)
+ 		back = sum(flt(s.leg_distance_km) for s in stops if s.stop_type == "End")
+@@ -268,7 +365,7 @@ def board(name):
+ 		jobs = list(dict.fromkeys(s.reference_name for s in stops if s.reference_name))
+ 		total_ex += km - back
+ 		cards.append({"vehicle": veh, "driver": vr.driver if vr else None, "driver_name": frappe.db.get_value("Driver", vr.driver, "full_name") if vr and vr.driver else None,
+-			"existing_trip": vr.existing_trip if vr else None, "override": bool(vr and vr.driver_override),
++			"existing_trip": vr.existing_trip if vr else None, "overload": over.get(veh), "override": bool(vr and vr.driver_override),
+ 			"jobs": [{"job": j, "group": job_rows[j].group if j in job_rows else None, "weight": flt(job_rows[j].weight) if j in job_rows else 0} for j in jobs],
+ 			"km": round(km, 1), "km_one_way": round(km - back, 1), "minutes": round(mins), "peak_load": round(peak, 1), "capacity": cap,
+ 			"util": round(100 * peak / cap) if cap else None, "cost": round(km * flt(vr.cost_per_km), 2) if vr else 0,
+@@ -276,7 +373,7 @@ def board(name):
+ 			"stops": [{"seq": s.sequence, "type": s.stop_type, "location": s.location, "job": s.reference_name, "arrival": s.planned_arrival, "km": round(flt(s.leg_distance_km), 1), "lat": flt(s.latitude), "lng": flt(s.longitude)} for s in stops]})
+ 	unassigned = [{"job": u.reference_name, "group": job_rows[u.reference_name].group if u.reference_name in job_rows else None, "reason": u.reason, "fix": _fix_for(u.reason)} for u in run.unassigned]
+ 	free = [{"vehicle": v.vehicle, "note": v.availability_note} for v in run.vehicles if v.vehicle not in by_vehicle]
+-	return {"status": run.status, "accepted": run.status == "Accepted", "cards": cards, "unassigned": unassigned, "unused_vehicles": free,
++	return {"status": run.status, "accepted": run.status == "Accepted", "can_manage": _may_manage(), "by_hand": bool(run.manual_layout), "cards": cards, "unassigned": unassigned, "unused_vehicles": free,
+ 		"vehicles_for_move": [v.vehicle for v in run.vehicles],
+ 		"summary": {"assigned": run.jobs_assigned, "unassigned": run.jobs_unassigned, "vehicles_used": run.vehicles_used, "km": round(flt(run.total_distance_km), 1),
+ 			"km_one_way": round(total_ex, 1), "minutes": round(flt(run.total_duration_minutes)), "cost": flt(run.estimated_cost), "provider": run.matrix_provider_used, "traffic": bool(run.traffic_used)}}
+@@ -287,8 +384,8 @@ def move_job(name, job, vehicle=None):
+ 	"""Planner decision on the review board: put a job on a chosen vehicle (or release it) and solve again. Returns the distance before and after."""
+ 	run = frappe.get_doc("Route Plan Run", name)
+ 	run.check_permission("write")
+-	if run.status == "Accepted":
+-		frappe.throw(_("This plan is already accepted."))
++	if run.status in ("Accepted", "Cancelled"):
++		frappe.throw(_("This plan is {0} and is locked.").format(_(run.status)))
+ 	row = next((j for j in run.jobs if j.transport_job == job), None)
+ 	if not row:
+ 		frappe.throw(_("Job {0} is not on this plan.").format(job))
+@@ -297,9 +394,15 @@ def move_job(name, job, vehicle=None):
+ 	if row.existing_trip and not row.locked_on_trip and vehicle:
+ 		frappe.throw(_("{0} is on draft trip {1}, so it stays with that trip's vehicle. Cancel or change the trip first.").format(job, row.existing_trip))
+ 	before = {"km": flt(run.total_distance_km), "assigned": cint(run.jobs_assigned)}
+-	row.preferred_vehicle = vehicle or None
+-	run.save()
+-	planner.run_plan(name)
++	if cint(run.manual_layout):  # solving again would undo the planner's other changes
++		now = {veh: [j for j in jobs if j != job] for veh, jobs in layout.carried(run).items()}
++		if vehicle:
++			now.setdefault(vehicle, []).append(job)
++		layout.save(run, [{"vehicle": veh, "stops": [{"orders": [j]} for j in jobs]} for veh, jobs in now.items()])
++	else:
++		row.preferred_vehicle = vehicle or None
++		run.save()
++		planner.run_plan(name)
+ 	run.reload()
+ 	placed = next((s.vehicle for s in run.results if s.reference_name == job and s.stop_type == "Pickup"), None)
+ 	reason = next((u.reason for u in run.unassigned if u.reference_name == job), None)
+diff --git a/quantbit_routing_optimization/engine/grouping.py b/quantbit_routing_optimization/engine/grouping.py
+new file mode 100644
+index 0000000..15891ee
+--- /dev/null
++++ b/quantbit_routing_optimization/engine/grouping.py
+@@ -0,0 +1,114 @@
++"""Orders of one outlet are one stop.
++
++The solver compares every pair of jobs, so a day with many small orders per outlet is too large for it and most orders are left out. Jobs that go
++from the same place to the same place under the same rules are therefore solved as one job, and the answer is split again: every order keeps its
++own pickup and delivery line. Knows nothing about Frappe.
++"""
++from dataclasses import replace
++
++from .models import Job, Problem, RouteStop, Solution
++from .solver import _ckey, solve, why_not
++
++MIN_WINDOW = 60  # orders are only joined when they still share this many minutes in which they can be picked up and delivered
++SPLIT_ROUNDS = 3
++
++
++def _key(j: Job):
++	return (_ckey(j.pickup), _ckey(j.delivery), j.vehicle_type, j.needs, j.segregation, j.temp_class, j.allowed_types, tuple(sorted((j.max_vehicle or {}).items())),
++		j.pinned_vehicle, j.group, j.sharing, j.priority)
++
++
++def _overlap(a, b):
++	"""Common part of two windows (None = any time). False when too little is left."""
++	if a is None or b is None:
++		return a or b
++	lo, hi = max(a[0], b[0]), min(a[1], b[1])
++	return (lo, hi) if hi - lo >= MIN_WINDOW or a == b else False
++
++
++def merge(members: list[Job], extra: float) -> Job:
++	"""One solver job for these orders. The stop takes the longest order's time plus `extra` minutes for each further order."""
++	if len(members) == 1:
++		return members[0]
++	pw = dw = None
++	for m in members:
++		pw, dw = _overlap(pw, m.pickup_window), _overlap(dw, m.delivery_window)
++	more = extra * (len(members) - 1)
++	return replace(members[0], id="+".join(m.id for m in members), weight=sum(m.weight for m in members), volume=sum(m.volume for m in members), pickup_window=pw, delivery_window=dw,
++		pickup_service=max(m.pickup_service for m in members) + more, delivery_service=max(m.delivery_service - m.delivery_handling for m in members) + sum(m.delivery_handling for m in members) + more,
++		delivery_handling=sum(m.delivery_handling for m in members), size=len(members))
++
++
++def group(problem: Problem) -> list[list[Job]]:
++	"""Orders that can share a stop, never more than the largest vehicle that may carry them can take."""
++	groups: dict = {}
++	for j in problem.jobs:
++		if j.sharing == "Alone":  # the customer does not allow a second order on the truck
++			groups[("alone", j.id)] = [([j], j.pickup_window, j.delivery_window)]
++			continue
++		fits = [v for v in problem.vehicles if why_not(j, v) is None]
++		cap = lambda attr, fits=fits: max((getattr(v, attr) or float("inf") for v in fits), default=0)
++		max_w, max_v = cap("capacity_weight"), cap("capacity_volume")
++		bins = groups.setdefault(_key(j), [])
++		for i, (members, pw, dw) in enumerate(bins):
++			p, d = _overlap(pw, j.pickup_window), _overlap(dw, j.delivery_window)
++			if p is False or d is False or (problem.max_jobs_per_route and len(members) >= problem.max_jobs_per_route) or sum(m.weight for m in members) + j.weight > max_w or sum(m.volume for m in members) + j.volume > max_v:
++				continue
++			bins[i] = (members + [j], p, d)
++			break
++		else:
++			bins.append(([j], j.pickup_window, j.delivery_window))
++	return [members for bins in groups.values() for members, _p, _d in bins]
++
++
++def _halves(members):
++	"""Two groups of about the same load."""
++	a, b, wa, wb = [], [], 0, 0
++	for m in sorted(members, key=lambda m: -m.weight):
++		if wa <= wb and len(a) <= len(members) - 1:
++			a, wa = a + [m], wa + m.weight
++		else:
++			b, wb = b + [m], wb + m.weight
++	if not b:  # orders without a weight
++		a, b = members[::2], members[1::2]
++	return [a, b]
++
++
++def ungroup(sol: Solution, members: dict[str, list[Job]]) -> Solution:
++	"""Back to one pickup and one delivery line per order. Deliveries run in the opposite order of the pickups, so loading stays last in, first out."""
++	for veh, stops in sol.routes.items():
++		out = []
++		for s in stops:
++			ms = members.get(s.job) or []
++			if len(ms) < 2:
++				out.append(replace(s, sequence=len(out) + 1))
++				continue
++			pickup = s.kind == "Pickup"
++			step = (s.departure_min - s.arrival_min) / len(ms)
++			load = s.load_weight + sum(m.weight for m in ms) * (-1 if pickup else 1)
++			for k, m in enumerate(ms if pickup else reversed(ms)):
++				load += m.weight if pickup else -m.weight
++				out.append(RouteStop(vehicle=veh, sequence=len(out) + 1, kind=s.kind, point=s.point, job=m.id, arrival_min=s.arrival_min + k * step, departure_min=s.arrival_min + (k + 1) * step,
++					leg_km=s.leg_km if k == 0 else 0, leg_min=s.leg_min if k == 0 else 0, load_weight=round(load, 2), traffic_delay_min=s.traffic_delay_min if k == 0 else 0))
++		sol.routes[veh] = out
++	sol.unassigned = [(m.id, reason) for jid, reason in sol.unassigned for m in members[jid]]
++	return sol
++
++
++def solve_grouped(problem: Problem, matrix_fn, depart_at=None) -> Solution:
++	"""Solve with the orders of an outlet as one stop. A group that finds no place is halved and the plan is solved again; the plan that leaves out the fewest orders wins."""
++	extra = problem.extra_order_minutes or 0
++	groups, best, seconds = group(problem), None, 0
++	for _round in range(SPLIT_ROUNDS + 1):
++		merged = {(j := merge(ms, extra)).id: (j, ms) for ms in groups}
++		sol = solve(replace(problem, jobs=[j for j, _ms in merged.values()]), matrix_fn, depart_at=depart_at)
++		seconds += sol.solver_seconds
++		left = {jid for jid, _reason in sol.unassigned}
++		sol = ungroup(sol, {jid: ms for jid, (_j, ms) in merged.items()})
++		if best is None or (len(sol.unassigned), sol.total_km) < (len(best.unassigned), best.total_km):
++			best = sol
++		if not any(len(merged[jid][1]) > 1 for jid in left):
++			break
++		groups = [half for jid, (_j, ms) in merged.items() for half in (_halves(ms) if jid in left and len(ms) > 1 else [ms])]
++	best.solver_seconds = round(seconds, 2)
++	return best
+diff --git a/quantbit_routing_optimization/engine/models.py b/quantbit_routing_optimization/engine/models.py
+index f63f268..6aa2bb6 100644
+--- a/quantbit_routing_optimization/engine/models.py
++++ b/quantbit_routing_optimization/engine/models.py
+@@ -30,6 +30,8 @@ class Job:
+ 	group: str | None = None  # who owns the cargo (customer)
+ 	sharing: str = "Any"  # Any / Same Group Only / Alone
+ 	priority: int = 1  # 1 normal, 2 high, 3 critical: multiplies the penalty for leaving the job out
++	delivery_handling: float = 0  # the part of delivery_service that grows with the load (minutes)
++	size: int = 1  # how many orders this job stands for, see grouping.py
+ 
+ 
+ @dataclass
+@@ -57,6 +59,8 @@ class Problem:
+ 	unassigned_penalty: int = 1_000_000
+ 	overdue_windows: int = 0
+ 	warnings: list = field(default_factory=list)
++	max_jobs_per_route: int = 0  # 0 = no limit
++	extra_order_minutes: float | None = None  # orders handled at one place in a row: the first takes its service time, each further one only this. None = each takes its full time
+ 	lifo: bool = False  # on one vehicle, the load picked up last is dropped first (no crossing pickup/drop intervals)
+ 
+ 
+diff --git a/quantbit_routing_optimization/engine/solver.py b/quantbit_routing_optimization/engine/solver.py
+index cfe5cef..6c69e2e 100644
+--- a/quantbit_routing_optimization/engine/solver.py
++++ b/quantbit_routing_optimization/engine/solver.py
+@@ -17,7 +17,7 @@ def _ckey(p):
+ 	return (round(p.lat, 6), round(p.lng, 6))
+ 
+ 
+-NEED_LABEL = {"dg": "a vehicle approved for dangerous goods", "dgdriver": "a driver with a valid dangerous-goods certificate"}
++NEED_LABEL = {"compartments": "a truck with separate temperature compartments", "cold": "a temperature-controlled vehicle for its cold goods", "dg": "a vehicle approved for dangerous goods", "dgdriver": "a driver with a valid dangerous-goods certificate"}
+ 
+ 
+ def why_not(job, v):
+@@ -27,6 +27,8 @@ def why_not(job, v):
+ 	if job.vehicle_type and v.vehicle_type and v.vehicle_type != job.vehicle_type:
+ 		return f"No vehicle of type {job.vehicle_type} was given."
+ 	missing = sorted(job.needs - v.provides)
++	if missing and missing[0].startswith("permit:"):
++		return f"The delivery point asks for a truck with a valid document of type {missing[0][7:]}; none of the vehicles given has it."
+ 	if missing:
+ 		label = NEED_LABEL.get(missing[0]) or (f"a vehicle that can hold temperature class {missing[0][5:]}" if missing[0].startswith("temp:") else missing[0])
+ 		return f"Needs {label}; none of the vehicles given has it."
+@@ -40,6 +42,17 @@ def why_not(job, v):
+ 	return None
+ 
+ 
++def apart(a, b):
++	"""Two jobs that may never share a vehicle."""
++	if a.sharing == "Alone" or b.sharing == "Alone":
++		return True
++	if a.segregation and b.segregation and a.segregation != b.segregation:
++		return True  # S17: dangerous goods of different segregation groups
++	if a.temp_class and b.temp_class and a.temp_class != b.temp_class:
++		return True  # S17: different temperature classes
++	return "Same Group Only" in (a.sharing, b.sharing) and a.group != b.group
++
++
+ def solve(problem: Problem, matrix_fn: Callable, depart_at=None) -> Solution:
+ 	from ortools.constraint_solver import pywrapcp, routing_enums_pb2
+ 
+@@ -125,9 +138,16 @@ def solve(problem: Problem, matrix_fn: Callable, depart_at=None) -> Solution:
+ 	manager = pywrapcp.RoutingIndexManager(len(nodes), len(vehicles), starts, ends)
+ 	routing = pywrapcp.RoutingModel(manager)
+ 
++	def service(a, b):
++		"""Seconds spent at a before going to b. Staying at the same place for the next order costs only the extra-order time."""
++		if problem.extra_order_minutes is not None and b is not None and nodes[a]["job"] and nodes[b]["job"] and nodes[a]["kind"] == nodes[b]["kind"] and nodes[a]["coord"] == nodes[b]["coord"]:
++			handling = nodes[a]["job"].delivery_handling if nodes[a]["kind"] == "Delivery" else 0
++			return min(nodes[a]["service"], max(1, int((problem.extra_order_minutes * nodes[a]["job"].size + handling) * 60)))
++		return nodes[a]["service"]
++
+ 	def time_cb(fi, ti):
+ 		a, b = manager.IndexToNode(fi), manager.IndexToNode(ti)
+-		return secs(a, b) + nodes[a]["service"]
++		return secs(a, b) + service(a, b)
+ 
+ 	tcb = routing.RegisterTransitCallback(time_cb)
+ 	routing.AddDimension(tcb, HORIZON_S, HORIZON_S, False, "Time")
+@@ -157,6 +177,10 @@ def solve(problem: Problem, matrix_fn: Callable, depart_at=None) -> Solution:
+ 		routing.AddDimensionWithVehicleCapacity(demand, 0, caps, True, name)
+ 	wdim = routing.GetDimensionOrDie("Weight")
+ 
++	if problem.max_jobs_per_route:
++		count = routing.RegisterUnaryTransitCallback(lambda fi: nodes[manager.IndexToNode(fi)]["job"].size if nodes[manager.IndexToNode(fi)]["kind"] == "Delivery" else 0)
++		routing.AddDimension(count, 0, problem.max_jobs_per_route, True, "Jobs")
++
+ 	# ---- shifts and route length
+ 	for vi, v in enumerate(vehicles):
+ 		s, e = int(max(0, v.shift[0]) * 60), int(max(v.shift[0], v.shift[1]) * 60)
+@@ -178,19 +202,10 @@ def solve(problem: Problem, matrix_fn: Callable, depart_at=None) -> Solution:
+ 		solver.Add(routing.VehicleVar(p) == routing.VehicleVar(d))
+ 		solver.Add(time_dim.CumulVar(p) <= time_dim.CumulVar(d))
+ 		solver.Add(routing.ActiveVar(p) == routing.ActiveVar(d))
+-		routing.AddDisjunction([p], problem.unassigned_penalty * max(1, j.priority))
++		routing.AddDisjunction([p], problem.unassigned_penalty * max(1, j.priority) * max(1, j.size))
+ 		routing.AddDisjunction([d], 0)
+ 
+ 	# ---- who may share a vehicle: a job that must ride alone, or only with its own group, is kept off vehicles with others
+-	def apart(a, b):
+-		if a.sharing == "Alone" or b.sharing == "Alone":
+-			return True
+-		if a.segregation and b.segregation and a.segregation != b.segregation:
+-			return True  # S17: dangerous goods of different segregation groups
+-		if a.temp_class and b.temp_class and a.temp_class != b.temp_class:
+-			return True  # S17: different temperature classes
+-		return "Same Group Only" in (a.sharing, b.sharing) and a.group != b.group
+-
+ 	for i, (a, pa, da) in enumerate(pairs):
+ 		for b, pb, db in pairs[i + 1:]:
+ 			if apart(a, b):
+@@ -243,8 +258,9 @@ def solve(problem: Problem, matrix_fn: Callable, depart_at=None) -> Solution:
+ 			if is_end and n["kind"] == "Free":
+ 				break  # open-ended route: it stops at the previous real stop
+ 			kind = "End" if is_end else n["kind"]
++			after = None if is_end else manager.IndexToNode(assignment.Value(routing.NextVar(idx)))
+ 			stops.append(RouteStop(vehicle=v.id, sequence=seq, kind=kind, point=n["point"], job=n["job"].id if n["job"] else None,
+-				arrival_min=arrive, departure_min=arrive + n["service"] / 60, leg_km=round(leg_km, 3), leg_min=round(leg_min, 1), load_weight=round(load, 2)))
++				arrival_min=arrive, departure_min=arrive + service(node, after) / 60, leg_km=round(leg_km, 3), leg_min=round(leg_min, 1), load_weight=round(load, 2)))
+ 			if n["job"]:
+ 				assigned.add(n["job"].id)
+ 			if is_end:
+diff --git a/quantbit_routing_optimization/install.py b/quantbit_routing_optimization/install.py
+index 978e6b2..548e2fa 100644
+--- a/quantbit_routing_optimization/install.py
++++ b/quantbit_routing_optimization/install.py
+@@ -8,6 +8,10 @@ MODULE = "Quantbit Routing Optimization"
+ TMS_ROLES = ("Transport Planner", "Transport Dispatcher", "Transport Operations Manager", "TMS Administrator")
+ 
+ TMS_CUSTOM_FIELDS = {
++	"Logistics Location": [
++		{"fieldname": "tms_required_permit", "label": "Truck Permit Required", "fieldtype": "Link", "options": "Logistics Document Type", "insert_after": "tms_max_vehicle_weight", "module": MODULE,
++			"description": "Route plans use only trucks that hold a valid compliance document of this type."},
++	],
+ 	"Transport Trip": [
+ 		{"fieldname": "route_plan_run", "label": "Route Plan Run", "fieldtype": "Link", "options": "Route Plan Run", "read_only": 1, "no_copy": 1, "insert_after": "route", "module": MODULE},
+ 		{"fieldname": "optimised", "label": "Route Optimised", "fieldtype": "Check", "read_only": 1, "no_copy": 1, "insert_after": "route_plan_run", "module": MODULE},
+diff --git a/quantbit_routing_optimization/layout.py b/quantbit_routing_optimization/layout.py
+new file mode 100644
+index 0000000..1a8fb1d
+--- /dev/null
++++ b/quantbit_routing_optimization/layout.py
+@@ -0,0 +1,211 @@
++"""The planner's own plan: which jobs each vehicle carries and in what order. Nothing is optimised here. The layout is checked, timed and stored
++in the same tables the optimizer fills, so accepting it works the same way."""
++from dataclasses import replace
++
++import frappe
++from frappe import _
++from frappe.utils import cint, flt
++
++from quantbit_routing_optimization import planner
++from quantbit_routing_optimization.adapters.registry import get_adapter
++from quantbit_routing_optimization.engine.models import RouteStop, Solution
++from quantbit_routing_optimization.engine.solver import _ckey, apart, why_not
++
++TINY = 0.001  # rounding, in kg and m3
++
++
++def carried(run) -> dict[str, list[str]]:
++	"""Vehicle -> its jobs in delivery order, as stored on the plan."""
++	out: dict[str, list[str]] = {}
++	for r in sorted(run.results, key=lambda x: (x.vehicle or "", x.sequence or 0)):
++		if r.stop_type == "Delivery" and r.reference_name:
++			out.setdefault(r.vehicle, []).append(r.reference_name)
++	return out
++
++
++def peaks(run) -> dict[str, tuple[float, float]]:
++	"""Vehicle -> the most weight and volume on board at one time."""
++	size = {r.transport_job: (flt(r.weight), flt(r.volume)) for r in run.jobs}
++	now, top = {}, {}
++	for r in sorted(run.results, key=lambda x: (x.vehicle or "", x.sequence or 0)):
++		if r.stop_type not in ("Pickup", "Delivery"):
++			continue
++		sign = 1 if r.stop_type == "Pickup" else -1
++		w, v = size.get(r.reference_name, (0, 0))
++		a, b = now.get(r.vehicle, (0, 0))
++		now[r.vehicle] = (a + sign * w, b + sign * v)
++		x, y = top.get(r.vehicle, (0, 0))
++		top[r.vehicle] = (max(x, now[r.vehicle][0]), max(y, now[r.vehicle][1]))
++	return top
++
++
++def overloads(run) -> dict[str, dict]:
++	"""Vehicles loaded above the plan's limit. `never` is set when no reason can allow the load."""
++	fill = flt(run.get("fill_percent")) / 100 or 1
++	adapter, out, load = get_adapter(run.adapter), {}, peaks(run)
++	for v in run.vehicles:
++		if v.vehicle not in load:
++			continue
++		w, vol = load[v.vehicle]
++		cw, cv = flt(v.capacity_weight), flt(v.capacity_volume)
++		said = []
++		if cw and w > cw * fill + TINY:
++			said.append(_("{0} kg, limit {1} kg").format(round(w, 1), round(cw * fill, 1)))
++		if cv and vol > cv * fill + TINY:
++			said.append(_("{0} m³, limit {1} m³").format(round(vol, 2), round(cv * fill, 2)))
++		if said:
++			top_w, top_v = adapter.absolute_limits(v)
++			never = (top_w and w > top_w + TINY) or (top_v and vol > top_v + TINY)
++			out[v.vehicle] = {"text": ", ".join(said), "never": bool(never), "reason": v.overload_reason, "by": v.overload_by}
++	return out
++
++
++def refuse_overloads(run):
++	for vehicle, o in overloads(run).items():
++		if o["never"]:
++			frappe.throw(_("Vehicle {0} carries {1}. That is more than the vehicle may carry, so no reason can allow it. Move jobs to another vehicle.").format(vehicle, o["text"]))
++		if not (o["reason"] or "").strip():
++			frappe.throw(_("Vehicle {0} is above the load limit of this plan ({1}). Move jobs to another vehicle, or let an authorized person allow it with a reason.").format(vehicle, o["text"]))
++
++
++def _read(run, trips):
++	"""The layout as {vehicle: [[jobs of stop 1], ...]}, with every job of the plan at most once."""
++	on_plan, vehicles = {r.transport_job for r in run.jobs if r.transport_job}, {v.vehicle for v in run.vehicles}
++	out, locks, seen = {}, set(), set()
++	for t in frappe.parse_json(trips) or []:
++		veh = t.get("vehicle")
++		if veh not in vehicles or veh in out:
++			frappe.throw(_("Vehicle {0} is not on this plan, or has two trips.").format(veh))
++		stops = []
++		for s in t.get("stops") or []:
++			jobs = s.get("orders") or []
++			for j in jobs:
++				if j not in on_plan or j in seen:
++					frappe.throw(_("Job {0} is not on this plan, or is planned twice. Nothing was saved.").format(j))
++				seen.add(j)
++				if s.get("locked"):
++					locks.add(j)
++			if jobs:
++				stops.append(jobs)
++		if stops:
++			out[veh] = stops
++	return out, locks, on_plan - seen
++
++
++def _drive(problem, v, stops, start, legs):
++	"""Times of one vehicle that starts at `start` (minutes). Loads in the opposite order of the deliveries, so the last load in is the first out."""
++	order = [j for jobs in stops for j in jobs]
++	line = []
++	for p in dict.fromkeys(_ckey(j.pickup) for j in reversed(order)):
++		line += [("Pickup", j) for j in reversed(order) if _ckey(j.pickup) == p]
++	line += [("Delivery", j) for j in order]
++	extra = problem.extra_order_minutes
++	out = [RouteStop(vehicle=v.id, sequence=1, kind="Start", point=v.start, job=None, arrival_min=start, departure_min=start, leg_km=0, leg_min=0)]
++	here, clock, load, wait, late = v.start, start, 0, 0, []
++	for i, (kind, j) in enumerate(line):
++		point, window, service = (j.pickup, j.pickup_window, j.pickup_service) if kind == "Pickup" else (j.delivery, j.delivery_window, j.delivery_service)
++		km, minutes = legs(here, point)
++		arrive = clock + minutes
++		if window and arrive < window[0]:
++			wait = wait or window[0] - arrive
++			arrive = window[0]
++		if window and arrive > window[1] + 0.5:
++			late.append((j.id, arrive, window[1]))
++		following = line[i + 1] if i + 1 < len(line) else None
++		if extra is not None and following and following[0] == kind and _ckey(following[1].pickup if kind == "Pickup" else following[1].delivery) == _ckey(point):
++			service = min(service, extra + (j.delivery_handling if kind == "Delivery" else 0))  # the next order is at the same door
++		load += j.weight if kind == "Pickup" else -j.weight
++		clock = arrive + service
++		out.append(RouteStop(vehicle=v.id, sequence=len(out) + 1, kind=kind, point=point, job=j.id, arrival_min=arrive, departure_min=clock, leg_km=round(km, 3), leg_min=round(minutes, 1), load_weight=round(load, 2)))
++		here = point
++	if not v.open_end:
++		km, minutes = legs(here, v.end)
++		clock += minutes
++		out.append(RouteStop(vehicle=v.id, sequence=len(out) + 1, kind="End", point=v.end, job=None, arrival_min=clock, departure_min=clock, leg_km=round(km, 3), leg_min=round(minutes, 1)))
++	return out, wait, late
++
++
++def _time(problem, v, stops, legs):
++	first = _drive(problem, v, stops, v.shift[0], legs)
++	if first[1]:  # rather leave later than wait at a closed door, unless that makes another stop late
++		later = _drive(problem, v, stops, v.shift[0] + first[1], legs)
++		if len(later[2]) <= len(first[2]) and later[0][-1].departure_min <= max(v.shift[1], first[0][-1].departure_min):
++			return later
++	return first
++
++
++def save(run, trips):
++	"""Check the layout, work out its times and store it on the plan."""
++	layout, locks, left = _read(run, trips)
++	before = carried(run)
++	was = {j: veh for veh, jobs in before.items() for j in jobs}
++	why_left = {u.reference_name: u.reason for u in run.unassigned}
++	for r in run.jobs:
++		r.preferred_vehicle = None  # the layout itself now says who drives what
++	settings = frappe.get_cached_doc("Routing Settings")
++	problem, skipped = planner.build_problem(run, settings)
++	jobs, usable, cannot = {j.id: j for j in problem.jobs}, {v.id: v for v in problem.vehicles}, dict(skipped)
++	notes = {v.vehicle: v.availability_note for v in run.vehicles}
++	routes = {}
++	for veh, stops in layout.items():
++		v = usable.get(veh)
++		if not v:
++			frappe.throw(_("Vehicle {0} cannot be used on this plan: {1}").format(veh, notes.get(veh) or _("it is not available")))
++		empty = replace(v, capacity_weight=0, capacity_volume=0)  # the load is judged for the whole trip, below
++		names = [j for s in stops for j in s]
++		for j in names:
++			if j in cannot:
++				frappe.throw(_("Job {0} cannot be planned: {1}").format(j, cannot[j]))
++			# A job may stay where it is when a rule changed later, but it cannot be moved into a breach.
++			if was.get(j) != veh and (why := why_not(jobs[j], empty)):
++				frappe.throw(_("Job {0} cannot go on vehicle {1}. {2}").format(j, veh, why.split("; ")[0].rstrip(".") + "."))
++		for i, a in enumerate(names):
++			for b in names[i + 1:]:
++				if (was.get(a) != veh or was.get(b) != veh) and apart(jobs[a], jobs[b]):
++					frappe.throw(_("Jobs {0} and {1} may not share a vehicle: their temperature, dangerous goods or customer sharing rules differ.").format(a, b))
++		for s in stops:
++			if len({_ckey(jobs[j].delivery) for j in s}) > 1:
++				frappe.throw(_("Jobs {0} are on one stop but go to different places.").format(", ".join(s)))
++		routes[veh] = (v, [[jobs[j] for j in s] for s in stops])
++
++	points = {}
++	for v, stops in routes.values():
++		for p in (v.start, v.end, *(q for s in stops for j in s for q in (j.pickup, j.delivery))):
++			points.setdefault(_ckey(p), (len(points), (p.lat, p.lng)))
++	said = []
++	sol = Solution()
++	if points:
++		m = planner.road_matrix(run, [c for _i, c in points.values()], said)
++		sol.provider, sol.traffic_applied = m.provider, m.traffic_applied
++
++		def legs(a, b):
++			x, y = points[_ckey(a)][0], points[_ckey(b)][0]
++			return m.distances_m[x][y] / 1000, m.durations_s[x][y] / 60
++	at = lambda minutes: str(frappe.utils.add_to_date(frappe.utils.get_datetime(run.plan_start), minutes=minutes))[11:16]
++	for veh, (v, stops) in routes.items():
++		line, _wait, late = _time(problem, v, stops, legs)
++		sol.routes[veh] = line
++		km = sum(s.leg_km for s in line)
++		sol.total_km += km
++		sol.total_min += line[-1].arrival_min - line[0].arrival_min
++		sol.total_cost += km * v.cost_per_km
++		for j, arrive, close in late:
++			said.append(_("{0}: job {1} is reached at {2}, after {3}.").format(veh, j, at(arrive), at(close)))
++		end = line[-1].departure_min
++		if end > v.shift[1] + 0.5:
++			said.append(_("{0}: ends at {1}, after the working hours end at {2}.").format(veh, at(end), at(v.shift[1])))
++		if v.max_route_minutes and end - line[0].arrival_min > v.max_route_minutes + 0.5:
++			said.append(_("{0}: is on the road for {1} minutes, the limit is {2}.").format(veh, round(end - line[0].arrival_min), v.max_route_minutes))
++		count = sum(len(s) for s in stops)
++		if problem.max_jobs_per_route and count > problem.max_jobs_per_route:
++			said.append(_("{0}: carries {1} jobs, the limit is {2}.").format(veh, count, problem.max_jobs_per_route))
++	sol.total_km, sol.total_min, sol.total_cost = round(sol.total_km, 2), round(sol.total_min, 1), round(sol.total_cost, 2)
++	sol.unassigned = [(j, why_left.get(j) or _("Taken off its trip by the planner.")) for j in (r.transport_job for r in run.jobs) if j in left and j not in cannot]
++
++	# An overload was allowed for one load. It ends when the load changes.
++	for v in run.vehicles:
++		if set(before.get(v.vehicle, [])) != {j for s in layout.get(v.vehicle, []) for j in s}:
++			v.overload_reason = v.overload_by = None
++	run.manual_layout = 1
++	planner._store(run, sol, skipped, said, locks)
++	return run
+diff --git a/quantbit_routing_optimization/patches.txt b/quantbit_routing_optimization/patches.txt
+index d175a05..5efca7b 100644
+--- a/quantbit_routing_optimization/patches.txt
++++ b/quantbit_routing_optimization/patches.txt
+@@ -5,3 +5,5 @@
+ [post_model_sync]
+ # Patches added in this section will be executed after doctypes are migrated
+ quantbit_routing_optimization.patches.copy_job_reference
++quantbit_routing_optimization.patches.set_outlet_grouping
++quantbit_routing_optimization.patches.set_plan_manager_roles
+diff --git a/quantbit_routing_optimization/patches/set_outlet_grouping.py b/quantbit_routing_optimization/patches/set_outlet_grouping.py
+new file mode 100644
+index 0000000..0ad2ea4
+--- /dev/null
++++ b/quantbit_routing_optimization/patches/set_outlet_grouping.py
+@@ -0,0 +1,9 @@
++"""Routing Settings that were saved before the outlet grouping existed hold no value for it: switch it on with the default time."""
++import frappe
++
++
++def execute():
++	saved = frappe.db.get_singles_dict("Routing Settings")
++	for field, value in (("group_orders_by_outlet", 1), ("additional_order_minutes", 5)):
++		if saved.get(field) is None:
++			frappe.db.set_single_value("Routing Settings", field, value, update_modified=False)
+diff --git a/quantbit_routing_optimization/patches/set_plan_manager_roles.py b/quantbit_routing_optimization/patches/set_plan_manager_roles.py
+new file mode 100644
+index 0000000..4685cf6
+--- /dev/null
++++ b/quantbit_routing_optimization/patches/set_plan_manager_roles.py
+@@ -0,0 +1,6 @@
++import frappe
++
++
++def execute():
++	if frappe.db.get_singles_dict("Routing Settings").get("plan_manager_roles") is None:
++		frappe.db.set_single_value("Routing Settings", "plan_manager_roles", "Transport Operations Manager\nTMS Administrator\nSystem Manager", update_modified=False)
+diff --git a/quantbit_routing_optimization/planner.py b/quantbit_routing_optimization/planner.py
+index 8ffb4ed..d3be15e 100644
+--- a/quantbit_routing_optimization/planner.py
++++ b/quantbit_routing_optimization/planner.py
+@@ -4,6 +4,7 @@ from frappe import _
+ from frappe.utils import add_to_date, cint, flt, get_datetime, now_datetime
+ 
+ from quantbit_routing_optimization.adapters.registry import get_adapter
++from quantbit_routing_optimization.engine.grouping import solve_grouped
+ from quantbit_routing_optimization.engine.models import Job, Point, Problem, Vehicle
+ from quantbit_routing_optimization.engine.providers.base import ProviderUnavailable
+ from quantbit_routing_optimization.engine.providers.registry import get_matrix
+@@ -47,7 +48,23 @@ def _intersect_window(w, lo, hi, run):
+ 	return (max(0, a), max(0, b))
+ 
+ 
++def _clock(run, value, days=0):
++	"""A time of day on the plan date as a datetime, or None."""
++	return get_datetime(f"{add_to_date(run.plan_date, days=days, as_string=True)[:10]} {value}") if value not in (None, "") else None
++
++
++def _service(run, r, default):
++	"""Minutes at the delivery point and how many of them grow with the load: a value on the job row wins, else the plan's own rule, else the default."""
++	if cint(r.delivery_service_minutes):
++		return cint(r.delivery_service_minutes), 0
++	handling = flt(run.get("minutes_per_100kg")) * flt(r.weight) / 100
++	if flt(run.get("minutes_per_unit")) and r.transport_job:
++		handling += flt(run.minutes_per_unit) * flt(frappe.db.get_value("Transport Job", r.transport_job, "number_of_packages"))
++	return (cint(run.get("minutes_per_stop")) or default) + handling, handling
++
++
+ def build_problem(run, settings):
++	fill = flt(run.get("fill_percent")) / 100 or 1
+ 	adapter = get_adapter(run.adapter)
+ 	service_default = cint(settings.default_service_minutes)
+ 	jobs, skipped, overdue, warnings = [], [], [], []
+@@ -55,7 +72,7 @@ def build_problem(run, settings):
+ 	for r in run.jobs:
+ 		ref = r.transport_job or f"row {r.idx}"
+ 		c = adapter.job_constraints(run, r) or {}
+-		r.constraint_note = "; ".join([c["blocked"]] if c.get("blocked") else c.get("notes", []))
++		r.constraint_note = "; ".join([c["blocked"]] if c.get("blocked") else [*c.get("notes", []), *c.get("remarks", [])])
+ 		if c.get("blocked"):
+ 			skipped.append((ref, c["blocked"]))
+ 			continue
+@@ -69,9 +86,11 @@ def build_problem(run, settings):
+ 		dwin = _window(run, r.deliver_from, r.deliver_by, overdue)
+ 		if c.get("delivery_window"):
+ 			dwin = _intersect_window(dwin, *c["delivery_window"], run)
++		dwin = _intersect_window(dwin, _clock(run, run.get("delivery_from")), _clock(run, run.get("delivery_to")), run) if any(run.get(f) not in (None, "") for f in ("delivery_from", "delivery_to")) else dwin
++		service, handling = _service(run, r, service_default)
+ 		jobs.append(Job(id=ref, pickup=pu, delivery=de, weight=flt(r.weight), volume=flt(r.volume), pickup_window=_window(run, r.ready_from, r.pickup_by, overdue),
+ 			delivery_window=dwin, pickup_service=cint(r.pickup_service_minutes) or service_default,
+-			delivery_service=cint(r.delivery_service_minutes) or service_default, vehicle_type=r.vehicle_type or None, priority=PRIORITY.get(r.priority, 1),
++			delivery_service=service, delivery_handling=handling, vehicle_type=r.vehicle_type or None, priority=PRIORITY.get(r.priority, 1),
+ 			group=r.group or None, sharing=r.sharing or "Any", pinned_vehicle=pin.get(r.existing_trip) if r.existing_trip and not r.locked_on_trip else None, needs=frozenset(c.get("needs") or ()), segregation=c.get("segregation"), temp_class=c.get("temp_class"),
+ 			allowed_types=frozenset(c["allowed_types"]) if c.get("allowed_types") else None, max_vehicle=c.get("max_vehicle") or {}))
+ 	pin = {v.existing_trip: v.vehicle for v in run.vehicles if v.existing_trip}
+@@ -104,12 +123,16 @@ def build_problem(run, settings):
+ 			continue
+ 		s0 = _minutes(run, r.shift_start) if r.shift_start else 0
+ 		s1 = _minutes(run, r.shift_end) if r.shift_end else s0 + DAY_MIN
++		if run.get("driver_shift_start") not in (None, ""):
++			s0 = max(s0, _minutes(run, _clock(run, run.driver_shift_start)))
++		if run.get("driver_shift_end") not in (None, ""):
++			s1 = min(s1, _minutes(run, _clock(run, run.driver_shift_end, days=1 if cint(run.get("overnight")) else 0)))
+ 		if c.get("shift_start"):
+ 			s0 = max(s0, _minutes(run, c["shift_start"]))
+ 		if c.get("shift_end"):
+ 			s1 = min(s1, _minutes(run, c["shift_end"]))
+ 		longest = [x for x in (cint(r.max_route_minutes), cint(c.get("max_route_minutes"))) if x]
+-		vehicles.append(Vehicle(id=r.vehicle, start=st, end=en, open_end=open_end, capacity_weight=flt(r.capacity_weight), capacity_volume=flt(r.capacity_volume),
++		vehicles.append(Vehicle(id=r.vehicle, start=st, end=en, open_end=open_end, capacity_weight=flt(r.capacity_weight) * fill, capacity_volume=flt(r.capacity_volume) * fill,
+ 			shift=(max(0, s0), max(s0, s1)), max_route_minutes=min(longest) if longest else 0, cost_per_km=flt(r.cost_per_km), vehicle_type=r.vehicle_type or None,
+ 			provides=frozenset(c.get("provides") or ()), specs=c.get("specs") or {}))
+ 	usable = {v.id for v in vehicles}
+@@ -122,12 +145,25 @@ def build_problem(run, settings):
+ 	if run.vehicles and not vehicles:
+ 		frappe.throw(_("No vehicle can be used on this plan: {0}").format(" | ".join(unavailable)))
+ 	problem = Problem(jobs=jobs, vehicles=vehicles, objective=run.objective or settings.default_objective or "Minimise Distance",
+-		time_limit_seconds=cint(settings.solver_time_limit_seconds) or 10, unassigned_penalty=cint(settings.unassigned_penalty) or 1_000_000, lifo=bool(adapter.lifo))
++		time_limit_seconds=cint(settings.solver_time_limit_seconds) or 10, unassigned_penalty=cint(settings.unassigned_penalty) or 1_000_000, lifo=bool(adapter.lifo),
++		max_jobs_per_route=cint(run.get("max_jobs_per_trip")),
++		extra_order_minutes=(flt(run.get("minutes_per_job")) or cint(settings.additional_order_minutes)) if cint(settings.group_orders_by_outlet) else None)
+ 	problem.overdue_windows = len(overdue)
+ 	problem.warnings = [*(f"Vehicle not used - {u}" for u in unavailable), *warnings]
+ 	return problem, skipped
+ 
+ 
++def road_matrix(run, coords, notes):
++	"""Distances and times for this plan. The plan's own speed counts where the source has no road speeds of its own."""
++	result, n = get_matrix(coords, depart_at=run.plan_start)
++	notes.extend(n)
++	speed = flt(run.get("average_speed_kmh"))
++	if speed and result.provider == "Haversine":
++		factor = (flt(frappe.db.get_single_value("Routing Settings", "avg_speed_kmph_fallback")) or 40) / speed
++		result.durations_s = [[x * factor for x in row] for row in result.durations_s]
++	return result
++
++
+ def run_plan(name):
+ 	"""Solve a plan and store the result. Safe to call from a background job."""
+ 	run = frappe.get_doc("Route Plan Run", name)
+@@ -142,14 +178,15 @@ def run_plan(name):
+ 		notes = []
+ 
+ 		def matrix_fn(coords):
+-			result, n = get_matrix(coords, depart_at=run.plan_start)
+-			notes.extend(n)
+-			return result
++			return road_matrix(run, coords, notes)
+ 
+-		sol = solve(problem, matrix_fn, depart_at=run.plan_start)
++		sol = (solve if problem.extra_order_minutes is None else solve_grouped)(problem, matrix_fn, depart_at=run.plan_start)
+ 		notes.extend(problem.warnings)
+ 		if problem.overdue_windows:
+ 			notes.append(f"{problem.overdue_windows} time window(s) were already past at the plan start and were planned as soon as possible.")
++		run.manual_layout = 0
++		for v in run.vehicles:  # an overload was allowed for one load, and the load is new now
++			v.overload_reason = v.overload_by = None
+ 		_store(run, sol, skipped, notes)
+ 	except Exception as e:
+ 		frappe.db.rollback()
+@@ -162,7 +199,7 @@ def run_plan(name):
+ 	return run.name
+ 
+ 
+-def _store(run, sol, skipped, notes):
++def _store(run, sol, skipped, notes, locks=()):
+ 	at = lambda m: add_to_date(get_datetime(run.plan_start), minutes=m)
+ 	run.set("results", [])
+ 	jobs_by_id = {(r.transport_job or f"row {r.idx}"): r for r in run.jobs}
+@@ -172,7 +209,7 @@ def _store(run, sol, skipped, notes):
+ 			run.append("results", {"vehicle": veh, "sequence": s.sequence, "stop_type": s.kind, "location": s.point.key, "latitude": s.point.lat, "longitude": s.point.lng,
+ 				"reference_doctype": "Transport Job" if ref else None, "reference_name": ref.transport_job if ref else None,
+ 				"planned_arrival": at(s.arrival_min), "planned_departure": at(s.departure_min), "leg_distance_km": s.leg_km, "leg_minutes": s.leg_min,
+-				"traffic_delay_minutes": s.traffic_delay_min, "load_weight": s.load_weight})
++				"traffic_delay_minutes": s.traffic_delay_min, "load_weight": s.load_weight, "locked": 1 if s.job in locks else 0})
+ 	run.set("unassigned", [])
+ 	for jid, reason in [*skipped, *sol.unassigned]:
+ 		ref = jobs_by_id.get(jid)
+diff --git a/quantbit_routing_optimization/quantbit_routing_optimization/doctype/route_plan_result_stop/route_plan_result_stop.json b/quantbit_routing_optimization/quantbit_routing_optimization/doctype/route_plan_result_stop/route_plan_result_stop.json
+index 1e8618c..fb0895a 100644
+--- a/quantbit_routing_optimization/quantbit_routing_optimization/doctype/route_plan_result_stop/route_plan_result_stop.json
++++ b/quantbit_routing_optimization/quantbit_routing_optimization/doctype/route_plan_result_stop/route_plan_result_stop.json
+@@ -19,7 +19,8 @@
+   "traffic_delay_minutes",
+   "load_weight",
+   "latitude",
+-  "longitude"
++  "longitude",
++  "locked"
+  ],
+  "fields": [
+   {
+@@ -109,6 +110,12 @@
+    "fieldtype": "Float",
+    "label": "Longitude",
+    "precision": "9"
++  },
++  {
++   "fieldname": "locked",
++   "fieldtype": "Check",
++   "label": "Position Fixed by the Planner",
++   "read_only": 1
+   }
+  ],
+  "sort_field": "creation",
+@@ -141,5 +148,6 @@
+   }
+  ],
+  "index_web_pages_for_search": 0,
+- "istable": 1
+-}
+\ No newline at end of file
++ "istable": 1,
++ "modified": "2026-12-29 15:20:00.000000"
++}
+diff --git a/quantbit_routing_optimization/quantbit_routing_optimization/doctype/route_plan_run/route_plan_run.js b/quantbit_routing_optimization/quantbit_routing_optimization/doctype/route_plan_run/route_plan_run.js
+index b330b4a..a1e506d 100644
+--- a/quantbit_routing_optimization/quantbit_routing_optimization/doctype/route_plan_run/route_plan_run.js
++++ b/quantbit_routing_optimization/quantbit_routing_optimization/doctype/route_plan_run/route_plan_run.js
+@@ -6,6 +6,7 @@ frappe.ui.form.on("Route Plan Run", {
+ 			query: "quantbit_routing_optimization.api.job_query",
+ 			filters: { company: doc.company, taken: (doc.jobs || []).filter((r) => r.name !== cdn && r.transport_job).map((r) => r.transport_job), plan: doc.name },
+ 		}));
++		frm.set_query("plan_type", () => ({ filters: { active: 1 } }));
+ 		// The driver list is rebuilt every time it opens: it leaves out drivers already chosen on other rows and drivers who cannot work that day.
+ 		frm.set_query("driver", "vehicles", (doc, cdt, cdn) => {
+ 			const row = locals[cdt][cdn];
+@@ -23,7 +24,7 @@ frappe.ui.form.on("Route Plan Run", {
+ 		const st = frm.doc.status;
+ 		if (frm.is_new()) return;
+ 		render_board(frm);
+-		if (st !== "Accepted") {
++		if (!["Accepted", "Cancelled"].includes(st)) {
+ 			frm.add_custom_button(__("Load Open Jobs"), () => call(frm, "load_jobs"), __("Load"));
+ 			frm.add_custom_button(__("Load Available Vehicles"), () => call(frm, "load_vehicles"), __("Load"));
+ 			frm.add_custom_button(__("Suggest Drivers"), () => {
+@@ -31,10 +32,14 @@ frappe.ui.form.on("Route Plan Run", {
+ 					callback: (r) => { frappe.show_alert({ message: __("{0} driver(s) filled", [r.message]), indicator: "green" }); frm.reload_doc(); } });
+ 			}, __("Load"));
+ 			frm.add_custom_button(__("Solve"), () => {
+-				frappe.call({ method: "quantbit_routing_optimization.api.solve_plan", args: { name: frm.doc.name }, freeze: true, freeze_message: __("Optimising routes..."),
++				const go = () => frappe.call({ method: "quantbit_routing_optimization.api.solve_plan", args: { name: frm.doc.name }, freeze: true, freeze_message: __("Optimising routes..."),
+ 					callback: (r) => { if (r.message && r.message.queued) frappe.show_alert(__("Planning in the background. This page refreshes when done.")); frm.reload_doc(); } });
++				if (frm.doc.manual_layout) frappe.confirm(__("This plan was changed by hand. Solving again replaces those changes. Continue?"), go);
++				else go();
+ 			}).addClass("btn-primary");
+ 		}
++		if (st === "Accepted") frm.add_custom_button(__("Reopen"), () => ask_reason(frm, __("Reopen this plan"), __("The draft trips of this plan are cancelled. Accepting again makes new ones."), "reopen_plan"));
++		if (st !== "Cancelled") frm.add_custom_button(__("Cancel Plan"), () => ask_reason(frm, __("Cancel this plan"), __("Its draft trips are cancelled and its jobs become free for another plan. This cannot be undone."), "cancel_plan"));
+ 		if (st === "Solved") {
+ 			frm.add_custom_button(__("Accept Plan"), () => {
+ 				const go = () => frappe.call({ method: "quantbit_routing_optimization.api.accept_plan", args: { name: frm.doc.name }, freeze: true,
+@@ -56,6 +61,15 @@ frappe.ui.form.on("Route Plan Run", {
+ 	},
+ });
+ 
++function ask_reason(frm, title, explain, method, args) {
++	const d = new frappe.ui.Dialog({ title, fields: [{ fieldtype: "HTML", options: `<p class="text-muted">${explain}</p>` }, { fieldtype: "Small Text", fieldname: "reason", label: __("Reason"), reqd: 1 }],
++		primary_action_label: title,
++		primary_action({ reason }) {
++			frappe.call({ method: `quantbit_routing_optimization.api.${method}`, args: { name: frm.doc.name, reason, ...args }, freeze: true, callback: () => { d.hide(); frm.reload_doc(); } });
++		} });
++	d.show();
++}
++
+ function call(frm, method) {
+ 	frappe.call({ method: `quantbit_routing_optimization.api.${method}`, args: { name: frm.doc.name }, freeze: true,
+ 		callback: (r) => {
+@@ -214,6 +228,7 @@ function draw_board(frm, $w, b) {
+ 			<div>${c.km_one_way} km · ${hm(c.minutes)} · ${hm_time(c.start)}–${hm_time(c.end)}${c.cost ? ` · ${format_currency(c.cost)}` : ""}</div>
+ 			${c.capacity ? `<div class="rb-bar"><i class="${hi ? "hi" : ""}" style="width:${Math.min(c.util, 100)}%"></i></div><div class="rb-note">${__("Peak load")} ${c.peak_load} / ${c.capacity} kg (${c.util}%)</div>` : ""}
+ 			<ul class="rb-stops">${c.stops.filter((x) => x.type !== "Start").map((x) => `<li><span class="tm">${hm_time(x.arrival)}</span>${x.type === "End" ? `<span class="text-muted">${__("Return to")} ${e(x.location)} (${x.km} km)</span>` : `<b>${e(x.type)}</b> ${e(x.location)}${x.job ? ` <a href="/app/transport-job/${e(x.job)}" class="text-muted">${e(x.job)}</a>` : ""}`}</li>`).join("")}</ul>
++			${c.overload ? `<div class="rb-un"><b>${__("Above the load limit")}</b>: ${e(c.overload.text)}${c.overload.reason ? `<div>${__("Allowed by")} ${e(c.overload.by || "")}: ${e(c.overload.reason)}</div>` : c.overload.never ? `<div>${__("More than the vehicle may carry. Move jobs to another vehicle.")}</div>` : b.can_manage && !locked ? ` <button class="btn btn-xs btn-warning rb-over" data-vehicle="${e(c.vehicle)}">${__("Allow with a reason")}</button>` : ""}</div>` : ""}
+ 			${c.note ? `<div class="rb-note" style="margin-top:6px">${e(c.note)}</div>` : ""}
+ 			${locked ? "" : `<div style="margin-top:8px">${c.jobs.filter((j) => !c.existing_trip).map((j) => `<button class="btn btn-xs btn-default rb-move" data-job="${e(j.job)}">${__("Move")} ${e(j.job.slice(-5))}…</button>`).join(" ")}</div>`}</div>`;
+ 	});
+@@ -232,6 +247,7 @@ function draw_board(frm, $w, b) {
+ 	}
+ 	$w.html(h);
+ 	$w.find(".rb-move").on("click", function (ev) { ev.stopPropagation(); move_dialog(frm, $(this).data("job"), b); });
++	$w.find(".rb-over").on("click", function (ev) { ev.stopPropagation(); ask_reason(frm, __("Allow this load"), __("Your name and reason are kept on the plan. The permission ends when the load changes."), "allow_overload", { vehicle: String($(this).data("vehicle")) }); });
+ 	draw_map($w, b);
+ }
+ 
+@@ -239,8 +255,8 @@ function move_dialog(frm, job, b) {
+ 	const d = new frappe.ui.Dialog({
+ 		title: __("Put {0} on a vehicle", [job]),
+ 		fields: [{ fieldname: "vehicle", fieldtype: "Select", label: __("Vehicle"), options: ["", ...b.vehicles_for_move].join("\n"), reqd: 0,
+-			description: __("The plan is solved again with this job on the chosen vehicle. The rules (capacity, sharing, unloading order, driver hours) are re-checked. Leave blank to let the planner decide.") }],
+-		primary_action_label: __("Move and Solve"),
++			description: b.by_hand ? __("This plan was changed by hand, so only this job moves. Leave blank to take it off its trip.") : __("The plan is solved again with this job on the chosen vehicle. The rules (capacity, sharing, unloading order, driver hours) are re-checked. Leave blank to let the planner decide.") }],
++		primary_action_label: b.by_hand ? __("Move") : __("Move and Solve"),
+ 		primary_action(v) {
+ 			d.hide();
+ 			frappe.call({ method: "quantbit_routing_optimization.api.move_job", args: { name: frm.doc.name, job, vehicle: v.vehicle || "" }, freeze: true, freeze_message: __("Solving again..."),
+diff --git a/quantbit_routing_optimization/quantbit_routing_optimization/doctype/route_plan_run/route_plan_run.json b/quantbit_routing_optimization/quantbit_routing_optimization/doctype/route_plan_run/route_plan_run.json
+index 96668f0..bf0f6c7 100644
+--- a/quantbit_routing_optimization/quantbit_routing_optimization/doctype/route_plan_run/route_plan_run.json
++++ b/quantbit_routing_optimization/quantbit_routing_optimization/doctype/route_plan_run/route_plan_run.json
+@@ -7,15 +7,33 @@
+  "field_order": [
+   "naming_series",
+   "title",
++  "plan_name",
+   "plan_date",
+   "company",
+   "adapter",
++  "plan_type",
+   "col1",
+   "status",
+   "objective",
+   "plan_start",
+   "depot_location",
+   "return_to_start",
++  "sb_rules",
++  "average_speed_kmh",
++  "minutes_per_stop",
++  "minutes_per_job",
++  "minutes_per_100kg",
++  "minutes_per_unit",
++  "max_jobs_per_trip",
++  "fill_percent",
++  "col_rules",
++  "driver_shift_start",
++  "driver_shift_end",
++  "overnight",
++  "delivery_from",
++  "delivery_to",
++  "temperature_rule",
++  "check_permits",
+   "sb_inputs",
+   "jobs",
+   "vehicles",
+@@ -23,6 +41,7 @@
+   "review_board",
+   "sb_summary",
+   "matrix_provider_used",
++  "manual_layout",
+   "traffic_used",
+   "solver_seconds",
+   "col2",
+@@ -37,6 +56,7 @@
+   "sb_un",
+   "unassigned",
+   "sb_log",
++  "cancel_reason",
+   "created_documents",
+   "error_log"
+  ],
+@@ -87,7 +107,7 @@
+    "fieldname": "status",
+    "fieldtype": "Select",
+    "label": "Status",
+-   "options": "Draft\nSolving\nSolved\nFailed\nAccepted",
++   "options": "Draft\nSolving\nSolved\nFailed\nAccepted\nCancelled",
+    "default": "Draft",
+    "read_only": 1,
+    "in_list_view": 1,
+@@ -256,6 +276,123 @@
+    "fieldtype": "Long Text",
+    "label": "Error Log",
+    "read_only": 1
++  },
++  {
++   "fieldname": "plan_name",
++   "fieldtype": "Data",
++   "label": "Plan Name"
++  },
++  {
++   "fieldname": "plan_type",
++   "fieldtype": "Link",
++   "label": "Plan Type",
++   "options": "Route Plan Type",
++   "description": "Fills the planning rules below that are still blank."
++  },
++  {
++   "fieldname": "sb_rules",
++   "fieldtype": "Section Break",
++   "label": "Planning Rules",
++   "collapsible": 1
++  },
++  {
++   "fieldname": "manual_layout",
++   "fieldtype": "Check",
++   "label": "Changed by Hand",
++   "read_only": 1
++  },
++  {
++   "fieldname": "cancel_reason",
++   "fieldtype": "Small Text",
++   "label": "Cancel Reason",
++   "read_only": 1
++  },
++  {
++   "fieldname": "average_speed_kmh",
++   "fieldtype": "Float",
++   "label": "Average Speed (km/h)",
++   "non_negative": 1,
++   "description": "Used while no road server is connected."
++  },
++  {
++   "fieldname": "minutes_per_stop",
++   "fieldtype": "Int",
++   "label": "Minutes per Stop",
++   "non_negative": 1
++  },
++  {
++   "fieldname": "minutes_per_job",
++   "fieldtype": "Float",
++   "label": "Minutes per Further Job at the Same Stop",
++   "non_negative": 1,
++   "description": "Blank uses the figure in Routing Settings."
++  },
++  {
++   "fieldname": "minutes_per_100kg",
++   "fieldtype": "Float",
++   "label": "Minutes per 100 kg",
++   "non_negative": 1
++  },
++  {
++   "fieldname": "minutes_per_unit",
++   "fieldtype": "Float",
++   "label": "Minutes per Unit",
++   "non_negative": 1
++  },
++  {
++   "fieldname": "max_jobs_per_trip",
++   "fieldtype": "Int",
++   "label": "Maximum Jobs per Trip",
++   "non_negative": 1
++  },
++  {
++   "fieldname": "fill_percent",
++   "fieldtype": "Float",
++   "label": "Load Limit (%)",
++   "non_negative": 1,
++   "description": "Trucks are filled up to this share of their weight and volume. More needs a reason and an authorized role."
++  },
++  {
++   "fieldname": "col_rules",
++   "fieldtype": "Column Break"
++  },
++  {
++   "fieldname": "driver_shift_start",
++   "fieldtype": "Time",
++   "label": "Driver Hours From"
++  },
++  {
++   "fieldname": "driver_shift_end",
++   "fieldtype": "Time",
++   "label": "Driver Hours To"
++  },
++  {
++   "fieldname": "overnight",
++   "fieldtype": "Check",
++   "label": "Driver Hours End the Next Day"
++  },
++  {
++   "fieldname": "delivery_from",
++   "fieldtype": "Time",
++   "label": "Deliver From"
++  },
++  {
++   "fieldname": "delivery_to",
++   "fieldtype": "Time",
++   "label": "Deliver To"
++  },
++  {
++   "fieldname": "temperature_rule",
++   "fieldtype": "Select",
++   "label": "Temperature Rule",
++   "options": "\nTemperature Controlled Truck\nCompartment per Class",
++   "description": "Blank: only the temperature class of the job counts. Temperature Controlled Truck: cold goods need a cooled truck, which may carry a mixed order. Compartment per Class: a mixed order needs a truck with a compartment for each class."
++  },
++  {
++   "fieldname": "check_permits",
++   "fieldtype": "Check",
++   "label": "Check Truck Permits",
++   "default": "1"
+   }
+  ],
+  "sort_field": "creation",
+@@ -290,5 +427,6 @@
+  "index_web_pages_for_search": 0,
+  "autoname": "naming_series:",
+  "title_field": "title",
+- "track_changes": 1
+-}
+\ No newline at end of file
++ "track_changes": 1,
++ "modified": "2026-12-29 15:20:00.000000"
++}
+diff --git a/quantbit_routing_optimization/quantbit_routing_optimization/doctype/route_plan_run/route_plan_run.py b/quantbit_routing_optimization/quantbit_routing_optimization/doctype/route_plan_run/route_plan_run.py
+index 2b23f8e..81a9c9a 100644
+--- a/quantbit_routing_optimization/quantbit_routing_optimization/doctype/route_plan_run/route_plan_run.py
++++ b/quantbit_routing_optimization/quantbit_routing_optimization/doctype/route_plan_run/route_plan_run.py
+@@ -2,21 +2,43 @@ import frappe
+ from frappe import _
+ from frappe.model.document import Document
+ 
++from quantbit_routing_optimization.quantbit_routing_optimization.doctype.route_plan_type.route_plan_type import RULES, check_rules
++
++CHECKS = ("overnight", "check_permits")
++EMPTY = (None, "", 0)
++
+ 
+ class RoutePlanRun(Document):
+ 	def validate(self):
+-		self.title = f"{self.plan_date} {self.company or ''}".strip()
++		before = self.get_doc_before_save()
++		if before and before.status == "Cancelled":
++			frappe.throw(_("This plan was cancelled. Make a new plan."))
++		self.title = (self.plan_name or f"{self.plan_date} {self.company or ''}").strip()
++		self.use_plan_type(before)
++		check_rules(self)
+ 		if not self.plan_start:
+ 			self.plan_start = f"{self.plan_date} 06:00:00"
+ 		self.check_jobs()
+ 		self.check_resources()
+-		before = self.get_doc_before_save()
+ 		if before and before.status == "Accepted" and self.status == "Accepted" and not self.flags.get("allow_accepted_edit"):
+ 			frappe.throw(_("An accepted plan cannot be edited. Duplicate it to plan again."))
+ 
++	def use_plan_type(self, before):
++		"""A newly chosen plan type fills the rules that are still blank, so a figure typed on the plan wins."""
++		if not self.plan_type or (before and before.plan_type == self.plan_type):
++			return
++		t = frappe.get_cached_doc("Route Plan Type", self.plan_type)
++		if not any(self.get(f) not in EMPTY for f in RULES if f not in CHECKS):
++			self.update({f: t.get(f) for f in CHECKS})
++		for f in RULES:
++			if f not in CHECKS and self.get(f) in EMPTY:
++				self.set(f, t.get(f))
++		if not self.depot_location:
++			self.depot_location, self.return_to_start = t.warehouse, t.return_to_start
++
+ 	def check_jobs(self):
+ 		"""Each Transport Job once. A job on a draft trip brings that trip's other jobs, vehicle and driver into the plan."""
+-		if self.status == "Accepted":
++		if self.status in ("Accepted", "Cancelled"):
+ 			return
+ 		seen = {}
+ 		for r in self.jobs:
+@@ -32,7 +54,7 @@ class RoutePlanRun(Document):
+ 
+ 	def check_resources(self):
+ 		"""One vehicle and one driver per row, and every driver able to work the plan day. Runs on every save, so a stale pick is caught."""
+-		if self.status == "Accepted":
++		if self.status in ("Accepted", "Cancelled"):
+ 			return
+ 		for field, label in (("vehicle", _("vehicle")), ("driver", _("driver"))):
+ 			seen = {}
+diff --git a/quantbit_routing_optimization/quantbit_routing_optimization/doctype/route_plan_type/__init__.py b/quantbit_routing_optimization/quantbit_routing_optimization/doctype/route_plan_type/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/quantbit_routing_optimization/quantbit_routing_optimization/doctype/route_plan_type/route_plan_type.json b/quantbit_routing_optimization/quantbit_routing_optimization/doctype/route_plan_type/route_plan_type.json
+new file mode 100644
+index 0000000..3b12b24
+--- /dev/null
++++ b/quantbit_routing_optimization/quantbit_routing_optimization/doctype/route_plan_type/route_plan_type.json
+@@ -0,0 +1,225 @@
++{
++ "actions": [],
++ "autoname": "field:plan_type_name",
++ "naming_rule": "By fieldname",
++ "creation": "2026-12-29 15:20:00.000000",
++ "doctype": "DocType",
++ "engine": "InnoDB",
++ "field_order": [
++  "plan_type_name",
++  "customer",
++  "col_head",
++  "warehouse",
++  "return_to_start",
++  "active",
++  "sb_rules",
++  "average_speed_kmh",
++  "minutes_per_stop",
++  "minutes_per_job",
++  "minutes_per_100kg",
++  "minutes_per_unit",
++  "max_jobs_per_trip",
++  "fill_percent",
++  "col_rules",
++  "driver_shift_start",
++  "driver_shift_end",
++  "overnight",
++  "delivery_from",
++  "delivery_to",
++  "temperature_rule",
++  "check_permits"
++ ],
++ "fields": [
++  {
++   "fieldname": "plan_type_name",
++   "fieldtype": "Data",
++   "label": "Plan Type Name",
++   "reqd": 1,
++   "unique": 1
++  },
++  {
++   "fieldname": "customer",
++   "fieldtype": "Link",
++   "label": "Customer",
++   "options": "Customer",
++   "in_list_view": 1,
++   "description": "Load Open Jobs takes only this customer's jobs."
++  },
++  {
++   "fieldname": "col_head",
++   "fieldtype": "Column Break"
++  },
++  {
++   "fieldname": "warehouse",
++   "fieldtype": "Link",
++   "label": "Warehouse",
++   "options": "Logistics Location",
++   "in_list_view": 1,
++   "description": "Trucks start here, and Load Open Jobs takes only jobs from here."
++  },
++  {
++   "fieldname": "return_to_start",
++   "fieldtype": "Check",
++   "label": "Trucks Return to the Warehouse"
++  },
++  {
++   "fieldname": "active",
++   "fieldtype": "Check",
++   "label": "Active",
++   "default": "1"
++  },
++  {
++   "fieldname": "sb_rules",
++   "fieldtype": "Section Break",
++   "label": "Planning Rules",
++   "description": "A blank rule is not applied."
++  },
++  {
++   "fieldname": "average_speed_kmh",
++   "fieldtype": "Float",
++   "label": "Average Speed (km/h)",
++   "non_negative": 1,
++   "description": "Used while no road server is connected."
++  },
++  {
++   "fieldname": "minutes_per_stop",
++   "fieldtype": "Int",
++   "label": "Minutes per Stop",
++   "non_negative": 1
++  },
++  {
++   "fieldname": "minutes_per_job",
++   "fieldtype": "Float",
++   "label": "Minutes per Further Job at the Same Stop",
++   "non_negative": 1,
++   "description": "Blank uses the figure in Routing Settings."
++  },
++  {
++   "fieldname": "minutes_per_100kg",
++   "fieldtype": "Float",
++   "label": "Minutes per 100 kg",
++   "non_negative": 1
++  },
++  {
++   "fieldname": "minutes_per_unit",
++   "fieldtype": "Float",
++   "label": "Minutes per Unit",
++   "non_negative": 1
++  },
++  {
++   "fieldname": "max_jobs_per_trip",
++   "fieldtype": "Int",
++   "label": "Maximum Jobs per Trip",
++   "non_negative": 1
++  },
++  {
++   "fieldname": "fill_percent",
++   "fieldtype": "Float",
++   "label": "Load Limit (%)",
++   "non_negative": 1,
++   "description": "Trucks are filled up to this share of their weight and volume. More needs a reason and an authorized role."
++  },
++  {
++   "fieldname": "col_rules",
++   "fieldtype": "Column Break"
++  },
++  {
++   "fieldname": "driver_shift_start",
++   "fieldtype": "Time",
++   "label": "Driver Hours From"
++  },
++  {
++   "fieldname": "driver_shift_end",
++   "fieldtype": "Time",
++   "label": "Driver Hours To"
++  },
++  {
++   "fieldname": "overnight",
++   "fieldtype": "Check",
++   "label": "Driver Hours End the Next Day"
++  },
++  {
++   "fieldname": "delivery_from",
++   "fieldtype": "Time",
++   "label": "Deliver From"
++  },
++  {
++   "fieldname": "delivery_to",
++   "fieldtype": "Time",
++   "label": "Deliver To"
++  },
++  {
++   "fieldname": "temperature_rule",
++   "fieldtype": "Select",
++   "label": "Temperature Rule",
++   "options": "\nTemperature Controlled Truck\nCompartment per Class",
++   "description": "Blank: only the temperature class of the job counts. Temperature Controlled Truck: cold goods need a cooled truck, which may carry a mixed order. Compartment per Class: a mixed order needs a truck with a compartment for each class."
++  },
++  {
++   "fieldname": "check_permits",
++   "fieldtype": "Check",
++   "label": "Check Truck Permits",
++   "default": "1"
++  }
++ ],
++ "links": [],
++ "module": "Quantbit Routing Optimization",
++ "name": "Route Plan Type",
++ "owner": "Administrator",
++ "modified_by": "Administrator",
++ "permissions": [
++  {
++   "role": "System Manager",
++   "read": 1,
++   "write": 1,
++   "create": 1,
++   "delete": 1,
++   "report": 1,
++   "export": 1,
++   "print": 1,
++   "email": 1,
++   "share": 1
++  },
++  {
++   "role": "Transport Operations Manager",
++   "read": 1,
++   "write": 1,
++   "create": 1,
++   "delete": 1,
++   "report": 1,
++   "export": 1,
++   "print": 1,
++   "email": 1,
++   "share": 1
++  },
++  {
++   "role": "TMS Administrator",
++   "read": 1,
++   "write": 1,
++   "create": 1,
++   "delete": 1,
++   "report": 1,
++   "export": 1,
++   "print": 1,
++   "email": 1,
++   "share": 1
++  },
++  {
++   "role": "Route Planner",
++   "read": 1,
++   "write": 0,
++   "create": 0,
++   "delete": 0,
++   "report": 1,
++   "export": 1,
++   "print": 1,
++   "email": 1,
++   "share": 1
++  }
++ ],
++ "sort_field": "modified",
++ "sort_order": "DESC",
++ "states": [],
++ "track_changes": 1,
++ "modified": "2026-12-29 15:20:00.000000"
++}
+diff --git a/quantbit_routing_optimization/quantbit_routing_optimization/doctype/route_plan_type/route_plan_type.py b/quantbit_routing_optimization/quantbit_routing_optimization/doctype/route_plan_type/route_plan_type.py
+new file mode 100644
+index 0000000..c657ae8
+--- /dev/null
++++ b/quantbit_routing_optimization/quantbit_routing_optimization/doctype/route_plan_type/route_plan_type.py
+@@ -0,0 +1,21 @@
++import frappe
++from frappe import _
++from frappe.model.document import Document
++from frappe.utils import flt
++
++RULES = ["average_speed_kmh", "minutes_per_stop", "minutes_per_job", "minutes_per_100kg", "minutes_per_unit", "max_jobs_per_trip", "fill_percent", "driver_shift_start", "driver_shift_end", "overnight", "delivery_from", "delivery_to", "temperature_rule", "check_permits"]
++
++
++class RoutePlanType(Document):
++	def validate(self):
++		check_rules(self)
++
++
++def check_rules(doc):
++	"""The same limits for a plan type and for a plan's own rules."""
++	if flt(doc.fill_percent) > 100:
++		frappe.throw(_("Load Limit cannot be above 100%. A heavier load is allowed truck by truck, with a reason."))
++	if doc.driver_shift_start and doc.driver_shift_end and not doc.overnight and str(doc.driver_shift_end).zfill(8) <= str(doc.driver_shift_start).zfill(8):
++		frappe.throw(_("Driver Hours To must be later than Driver Hours From."))
++	if doc.delivery_from and doc.delivery_to and str(doc.delivery_to).zfill(8) <= str(doc.delivery_from).zfill(8):
++		frappe.throw(_("Deliver To must be later than Deliver From."))
+diff --git a/quantbit_routing_optimization/quantbit_routing_optimization/doctype/route_plan_vehicle/route_plan_vehicle.json b/quantbit_routing_optimization/quantbit_routing_optimization/doctype/route_plan_vehicle/route_plan_vehicle.json
+index 2b37caa..e07a3da 100644
+--- a/quantbit_routing_optimization/quantbit_routing_optimization/doctype/route_plan_vehicle/route_plan_vehicle.json
++++ b/quantbit_routing_optimization/quantbit_routing_optimization/doctype/route_plan_vehicle/route_plan_vehicle.json
+@@ -27,7 +27,10 @@
+   "end_lat",
+   "end_lng",
+   "sb_avail",
+-  "availability_note"
++  "availability_note",
++  "sb_over",
++  "overload_reason",
++  "overload_by"
+  ],
+  "fields": [
+   {
+@@ -171,6 +174,24 @@
+    "label": "Availability Notes",
+    "read_only": 1,
+    "description": "Filled when the plan is solved: why the vehicle was not used, or the time it is free."
++  },
++  {
++   "fieldname": "sb_over",
++   "fieldtype": "Section Break",
++   "label": "Load Above the Limit"
++  },
++  {
++   "fieldname": "overload_reason",
++   "fieldtype": "Small Text",
++   "label": "Reason",
++   "read_only": 1
++  },
++  {
++   "fieldname": "overload_by",
++   "fieldtype": "Link",
++   "label": "Allowed By",
++   "options": "User",
++   "read_only": 1
+   }
+  ],
+  "sort_field": "creation",
+@@ -204,5 +225,6 @@
+  ],
+  "index_web_pages_for_search": 0,
+  "istable": 1,
+- "editable_grid": 1
+-}
+\ No newline at end of file
++ "editable_grid": 1,
++ "modified": "2026-12-29 15:20:00.000000"
++}
+diff --git a/quantbit_routing_optimization/quantbit_routing_optimization/doctype/routing_settings/routing_settings.json b/quantbit_routing_optimization/quantbit_routing_optimization/doctype/routing_settings/routing_settings.json
+index 8da1795..9b87d78 100644
+--- a/quantbit_routing_optimization/quantbit_routing_optimization/doctype/routing_settings/routing_settings.json
++++ b/quantbit_routing_optimization/quantbit_routing_optimization/doctype/routing_settings/routing_settings.json
+@@ -24,7 +24,11 @@
+   "solver_time_limit_seconds",
+   "col_s",
+   "default_service_minutes",
++  "group_orders_by_outlet",
++  "additional_order_minutes",
+   "unassigned_penalty",
++  "sb_rights",
++  "plan_manager_roles",
+   "sb_traffic",
+   "traffic_provider",
+   "use_traffic_for",
+@@ -145,6 +149,21 @@
+    "default": "15",
+    "description": "Used when a job gives no service time."
+   },
++  {
++   "default": "1",
++   "description": "Orders that go from the same place to the same outlet under the same rules are planned as one stop. Each order keeps its own line on the trip.",
++   "fieldname": "group_orders_by_outlet",
++   "fieldtype": "Check",
++   "label": "Group Orders by Outlet"
++  },
++  {
++   "default": "5",
++   "depends_on": "group_orders_by_outlet",
++   "description": "The first order at a stop takes its full service time. Each further order at the same stop adds these minutes.",
++   "fieldname": "additional_order_minutes",
++   "fieldtype": "Int",
++   "label": "Minutes per Additional Order"
++  },
+   {
+    "fieldname": "unassigned_penalty",
+    "fieldtype": "Int",
+@@ -187,6 +206,18 @@
+    "fieldname": "traffic_api_key",
+    "fieldtype": "Password",
+    "label": "Traffic API Key"
++  },
++  {
++   "fieldname": "sb_rights",
++   "fieldtype": "Section Break",
++   "label": "Plan Rights"
++  },
++  {
++   "fieldname": "plan_manager_roles",
++   "fieldtype": "Small Text",
++   "label": "Roles That May Overload and Reopen",
++   "default": "Transport Operations Manager\nTMS Administrator\nSystem Manager",
++   "description": "One role per line. They may allow a load above the plan's limit, and reopen or cancel an accepted plan."
+   }
+  ],
+  "sort_field": "creation",
+@@ -207,5 +238,6 @@
+   }
+  ],
+  "index_web_pages_for_search": 0,
+- "issingle": 1
+-}
+\ No newline at end of file
++ "issingle": 1,
++ "modified": "2026-12-29 15:20:00.000000"
++}
+diff --git a/quantbit_routing_optimization/tests/test_grouping.py b/quantbit_routing_optimization/tests/test_grouping.py
+new file mode 100644
+index 0000000..86e887a
+--- /dev/null
++++ b/quantbit_routing_optimization/tests/test_grouping.py
+@@ -0,0 +1,95 @@
++"""Outlet grouping. Needs no site: `python -m unittest quantbit_routing_optimization.tests.test_grouping`."""
++import unittest
++
++from quantbit_routing_optimization.engine.grouping import group, solve_grouped
++from quantbit_routing_optimization.engine.models import Job, Point, Problem, Vehicle
++from quantbit_routing_optimization.engine.providers.haversine import HaversineProvider
++
++DC = Point("DC", 23.68, 57.88)
++
++
++def outlet(i):
++	return Point(f"OUT{i}", 23.58 + 0.01 * (i % 5), 58.0 + 0.03 * i)
++
++
++def order(name, i, w=100, **kw):
++	return Job(name, DC, outlet(i), weight=w, volume=w / 400, pickup_service=15, delivery_service=15, group="A", **kw)
++
++
++def truck(name, cap=10000, **kw):
++	return Vehicle(name, DC, DC, capacity_weight=cap, capacity_volume=cap / 400, open_end=True, max_route_minutes=600, **kw)
++
++
++def plan(jobs, vehicles, seconds=1, **kw):
++	h = HaversineProvider({})
++	return solve_grouped(Problem(jobs, vehicles, time_limit_seconds=seconds, extra_order_minutes=5, lifo=True, **kw), lambda c: h.matrix(c))
++
++
++def sizes(jobs, vehicles=None):
++	return sorted(len(g) for g in group(Problem(jobs, vehicles or [truck("T")])))
++
++
++class TestGrouping(unittest.TestCase):
++	def test_orders_of_one_outlet_share_a_stop_and_keep_their_own_lines(self):
++		s = plan([order("A", 1), order("B", 1), order("C", 2)], [truck("T")])
++		self.assertEqual(s.unassigned, [])
++		stops = [x for x in s.routes["T"] if x.job]
++		self.assertEqual(sorted((x.job, x.kind) for x in stops), sorted((j, k) for j in "ABC" for k in ("Pickup", "Delivery")))
++		self.assertEqual([x.sequence for x in s.routes["T"]], list(range(1, len(s.routes["T"]) + 1)))
++		drops = [x for x in stops if x.kind == "Delivery" and x.job in "AB"]
++		self.assertAlmostEqual(drops[1].departure_min - drops[0].arrival_min, 20)  # 15 for the first, 5 for the second
++		self.assertEqual(drops[1].leg_km, 0)
++		self.assertEqual(stops[-1].load_weight, 0)
++		self.assertEqual(max(x.load_weight for x in stops), 300)
++
++	def test_last_in_first_out_holds_per_order(self):
++		s = plan([order(n, i) for n, i in (("A", 1), ("B", 1), ("C", 2), ("D", 2))], [truck("T")])
++		stack = []
++		for x in s.routes["T"]:
++			if x.kind == "Pickup":
++				stack.append(x.job)
++			elif x.kind == "Delivery":
++				self.assertEqual(stack.pop(), x.job)
++
++	def test_different_rules_are_not_joined(self):
++		self.assertEqual(sizes([order("A", 1, temp_class="F"), order("B", 1, temp_class="C")]), [1, 1])
++		self.assertEqual(sizes([order("A", 1, sharing="Alone"), order("B", 1, sharing="Alone")]), [1, 1])
++		self.assertEqual(sizes([order("A", 1, pinned_vehicle="T"), order("B", 1)]), [1, 1])
++		self.assertEqual(sizes([order("A", 1, priority=3), order("B", 1)]), [1, 1])
++
++	def test_time_windows_must_overlap(self):
++		self.assertEqual(sizes([order("A", 1, delivery_window=(0, 200)), order("B", 1, delivery_window=(300, 500))]), [1, 1])
++		self.assertEqual(sizes([order("A", 1, delivery_window=(0, 400)), order("B", 1, delivery_window=(300, 500)), order("C", 1)]), [3])
++
++	def test_joined_orders_keep_the_tightest_deadline(self):
++		s = plan([order("A", 1, delivery_window=(0, 1000)), order("B", 1, delivery_window=(0, 120))], [truck("T")])
++		self.assertEqual(s.unassigned, [])
++		self.assertLessEqual(max(x.arrival_min for x in s.routes["T"] if x.kind == "Delivery"), 121)
++
++	def test_more_than_a_truck_is_split_over_trucks(self):
++		s = plan([order(f"J{i}", 1, 3000) for i in range(6)], [truck("T1"), truck("T2")])
++		self.assertEqual(s.unassigned, [])
++		self.assertEqual(len(s.routes), 2)
++		for stops in s.routes.values():
++			self.assertLessEqual(max(x.load_weight for x in stops), 10000)
++
++	def test_group_that_does_not_fit_is_halved(self):
++		# 9 t of orders for one outlet, trucks of 10 t and 5 t; another outlet fills half of the large one
++		jobs = [order(f"J{i}", 1, 1500) for i in range(6)] + [order("BIG", 2, 5500)]
++		s = plan(jobs, [truck("T1"), truck("T2", 5000)])
++		self.assertEqual(s.unassigned, [])
++
++	def test_reason_is_given_for_every_order_left_out(self):
++		s = plan([order("A", 1, vehicle_type="REEFER"), order("B", 1, vehicle_type="REEFER")], [truck("T", vehicle_type="DRY")])
++		self.assertEqual(sorted(j for j, _r in s.unassigned), ["A", "B"])
++		self.assertTrue(all("REEFER" in r for _j, r in s.unassigned))
++
++	def test_a_full_day(self):
++		jobs = [order(f"J{i}", i % 29, 240) for i in range(145)]
++		s = plan(jobs, [truck(f"T{i}", 12000) for i in range(6)], seconds=5)
++		self.assertEqual(s.unassigned, [])
++		self.assertEqual(len({x.job for r in s.routes.values() for x in r if x.kind == "Delivery"}), 145)
++
++
++if __name__ == "__main__":
++	unittest.main()
+diff --git a/quantbit_routing_optimization/tests/test_plan_rules.py b/quantbit_routing_optimization/tests/test_plan_rules.py
+new file mode 100644
+index 0000000..e3ed1e8
+--- /dev/null
++++ b/quantbit_routing_optimization/tests/test_plan_rules.py
+@@ -0,0 +1,34 @@
++"""Plan rules in the solver: how many jobs a trip takes, and minutes that grow with the load."""
++import unittest
++from dataclasses import replace
++
++from quantbit_routing_optimization.engine.grouping import merge, solve_grouped
++from quantbit_routing_optimization.engine.models import Job, Point, Problem, Vehicle
++from quantbit_routing_optimization.engine.providers.base import MatrixResult
++
++DC = Point("DC", 23.60, 57.90)
++SHOPS = [Point(f"S{i}", 23.60 + i / 100, 57.95) for i in range(1, 4)]
++
++
++def matrix(coords):
++	km = [[(abs(a[0] - b[0]) + abs(a[1] - b[1])) * 100 for b in coords] for a in coords]
++	return MatrixResult([[x * 60 for x in row] for row in km], [[x * 1000 for x in row] for row in km], "Test")
++
++
++def job(i, shop, **more):
++	return Job(id=f"J{i}", pickup=DC, delivery=SHOPS[shop], weight=100, pickup_service=5, delivery_service=10, **more)
++
++
++class TestPlanRules(unittest.TestCase):
++	def test_a_trip_takes_no_more_jobs_than_allowed(self):
++		jobs = [job(i, i % 3) for i in range(6)]
++		vehicles = [Vehicle(id=v, start=DC, end=DC, shift=(0, 900)) for v in "AB"]
++		sol = solve_grouped(Problem(jobs, vehicles, time_limit_seconds=2, max_jobs_per_route=4, extra_order_minutes=1), matrix)
++		self.assertEqual(sol.unassigned, [])
++		for stops in sol.routes.values():
++			self.assertLessEqual(sum(s.kind == "Delivery" for s in stops), 4)
++
++	def test_a_shared_stop_adds_every_loads_own_minutes(self):
++		a, b = (replace(job(i, 0), delivery_service=10 + h, delivery_handling=h) for i, h in ((1, 6), (2, 3)))
++		one = merge([a, b], extra=2)
++		self.assertEqual((one.delivery_service, one.delivery_handling), (10 + 6 + 3 + 2, 9))

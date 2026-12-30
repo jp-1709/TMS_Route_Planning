@@ -19,11 +19,11 @@ export type Blocker = 'maintenance' | 'audit_missing' | 'audit_expired' | 'not_a
  * Why a vehicle may not be planned for a movement date. Empty means it may.
  * Fleet is contracted and audited per customer, so a missing audit blocks as an expired one does.
  */
-export function vehicleBlockers(v: Pick<Vehicle, 'status' | 'audit_expiry' | 'approved_customers'>, date: string, customer?: string): Blocker[] {
+export function vehicleBlockers(v: Pick<Vehicle, 'status' | 'audit_expiry' | 'audit_optional' | 'approved_customers'>, date: string, customer?: string): Blocker[] {
   const out: Blocker[] = []
   if (v.status === 'Maintenance') out.push('maintenance')
   const audit = expiryState(v.audit_expiry, date)
-  if (audit === 'missing') out.push('audit_missing')
+  if (audit === 'missing' && !v.audit_optional) out.push('audit_missing')
   if (audit === 'expired') out.push('audit_expired')
   if (customer ? !v.approved_customers.includes(customer) : !v.approved_customers.length) out.push('not_approved')
   return out

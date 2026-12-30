@@ -90,6 +90,8 @@ export const tripHandlers: Record<string, (db: MockDb, args: Args) => unknown> =
     return { rows: rows.slice(start as number, (start as number) + (page_length as number)), total: rows.length }
   },
 
+  // The stand-in trucks report where they are now, not where they have been.
+  'trips.track': () => [],
   'trips.detail': (db, { trip }) => detail(db, find(db.trips, trip as string, 'Trip')),
 
   'trips.start_loading': (db, args) => {

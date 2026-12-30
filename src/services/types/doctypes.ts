@@ -63,6 +63,8 @@ export interface Vehicle extends FrappeDoc {
   approved_customers: string[]
   audit_certificate?: string
   audit_expiry?: string
+  /** The site does not ask for an audit date, so a missing one blocks nothing. */
+  audit_optional?: boolean
   temperature_capability: CargoType[]
   telematics_id?: string
 }
@@ -143,6 +145,9 @@ export interface DistributionOrder extends FrappeDoc {
   plan?: string | null
   trip?: string | null
   split_from?: string | null
+  /** The warehouse order this one was sent from, and how far the warehouse is with it. */
+  warehouse_order?: string | null
+  warehouse_status?: string | null
   cancel_reason?: string | null
 }
 
@@ -190,6 +195,8 @@ export interface Plan extends FrappeDoc, PlanRuleFields {
   trips: string[]
   estimated_start?: string
   cancel_reason?: string
+  /** Share of a truck above which a load needs a reason. Without it that is a full truck. */
+  sign_above?: number
 }
 
 /** An order as the planning screens need it: figures without item lines. */
@@ -273,6 +280,9 @@ export interface Trip extends FrappeDoc {
   override_reason?: string
   override_by?: string
   cancel_reason?: string
+  loading_started_at?: string
+  /** Where the trip starts. Trips of the planner take it from their plan. */
+  warehouse?: string
   /** Checked lines of the load list, see `loadList` in domain/trip. */
   loaded?: string[]
   stops: TripStop[]
@@ -310,6 +320,8 @@ export interface TripDetailDoc {
   /** Highest closing odometer of this vehicle so far. */
   last_odometer: number | null
   activity: ActivityEntry[]
+  /** What a step could not finish, in words for the user. */
+  notes?: string[]
 }
 
 // ---- Integration, reporting, workspace --------------------------------------
@@ -407,6 +419,15 @@ export interface TripReportDoc
   vehicle_type: string
   payload_kg: number
   capacity_cbm: number
+  /** What only the client's own report layouts show. */
+  order_numbers: string[]
+  references: string[]
+  loading_started_at?: string
+  /** Minutes between arrival and departure, over all stops. */
+  unloading_minutes: number
+  warehouse_name: string
+  owner?: string
+  creation?: string
 }
 
 export interface SavedView extends FrappeDoc {
@@ -484,6 +505,8 @@ const orderBase = {
   plan: optStr,
   trip: optStr,
   split_from: optStr,
+  warehouse_order: optStr,
+  warehouse_status: optStr,
   cancel_reason: optStr,
 }
 export const orderSchema = z.object({ ...orderBase, items: z.array(orderItemSchema) }) satisfies z.ZodMiniType<DistributionOrder>
@@ -521,7 +544,7 @@ export const outletSchema = z.object({
 }) satisfies z.ZodMiniType<Outlet>
 export const vehicleSchema = z.object({
   ...frappeDocShape, vehicle_type: str, payload_t: num, length_m: num, width_m: num, height_m: num, cbm: num, status: z.enum(VEHICLE_STATUSES), permits: strings,
-  shift_start: time, shift_end: time, overnight_allowed: flag, default_driver: text, approved_customers: strings, audit_certificate: text, audit_expiry: text,
+  shift_start: time, shift_end: time, overnight_allowed: flag, default_driver: text, approved_customers: strings, audit_certificate: text, audit_expiry: text, audit_optional: z.optional(z.boolean()),
   temperature_capability: z.array(cargoTypeSchema), telematics_id: text,
 }) satisfies z.ZodMiniType<Vehicle>
 export const driverSchema = z.object({

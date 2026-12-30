@@ -82,7 +82,7 @@ export function ReportsPage({ search }: { search: ReportsSearch }) {
   return (
     <Page
       title={t('Reports')}
-      actions={<><Button disabled={!ready} onClick={() => setDialog('print')}><Printer /> {t('Print or PDF')}</Button><Button variant="primary" disabled={!ready} onClick={save}><Download /> {t('Excel')}</Button></>}
+      actions={<><Button disabled={!ready} onClick={() => setDialog('print')}><Printer /> {t('Print or PDF')}</Button><Button variant="primary" disabled={!ready} onClick={save}><Download /> {t('Excel')}</Button><Button disabled={!ready} onClick={() => void runWorkbook(`client-report ${period}`, async () => (await import('./client-sheets')).clientSheets(rows!))}><Download /> {t('Client format')}</Button></>}
     >
       <nav aria-label={t('Report')} className="flex gap-1 overflow-x-auto border-b px-4">
         {TABS.map(([tab, label]) => (

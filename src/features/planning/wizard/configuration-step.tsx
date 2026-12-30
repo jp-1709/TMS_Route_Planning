@@ -7,8 +7,8 @@ import { fmtDate, fmtPct } from '@/lib/format'
 import { change } from './state'
 import type { Wizard } from './use-wizard'
 
-type NumberRule = { [K in keyof PlanRules]: PlanRules[K] extends number ? K : never }[keyof PlanRules]
-type TimeRule = { [K in keyof PlanRules]: PlanRules[K] extends string ? K : never }[keyof PlanRules]
+type NumberRule = { [K in keyof PlanRules]-?: PlanRules[K] extends number ? K : never }[keyof PlanRules]
+type TimeRule = { [K in keyof PlanRules]-?: PlanRules[K] extends string ? K : never }[keyof PlanRules]
 const NUMBERS: [NumberRule, string, min: number, max: number][] = [
   ['fillRatio', 'Fill limit (%)', 10, 100], ['averageSpeedKmh', 'Average speed (km/h)', 5, 120], ['maxJobsPerTrip', 'Max jobs per trip', 1, 500], ['fixedMinutesPerStop', 'Fixed minutes per stop', 0, 240], ['variableMinutesPerUnit', 'Extra minutes per unit', 0, 30],
 ]

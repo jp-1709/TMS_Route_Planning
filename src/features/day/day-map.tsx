@@ -43,7 +43,9 @@ export function DayMap({ data, focus, insets }: { data: DayModel; focus: DayFocu
   const routes = useMemo<MapRoute[]>(() => trips.map((x, i) => ({ id: x.name, color: routeColor(i), stops: x.stops.map((s) => ({ name: s.outletName, lat: s.latitude, lng: s.longitude })) })), [shape])
   const vehicles = useMemo<MapVehicle[]>(() => trips.flatMap((x, i) => (x.position ? [{ route: x.name, name: x.vehicle, color: routeColor(i), lat: x.position.latitude, lng: x.position.longitude, heading: x.position.heading ?? 0, title: t('{0}, {1}, {2}', x.vehicle, x.driverName, nextStop(x)) }] : [])), [trips])
   const origin = useMemo(() => ({ name: warehouse.warehouse_name, lat: warehouse.latitude, lng: warehouse.longitude }), [warehouse.warehouse_name, warehouse.latitude, warehouse.longitude])
-  return <RouteMap view={data.kpi.fromDate} origin={origin} routes={routes} vehicles={vehicles} focus={focus.hovered ?? focus.picked} picked={focus.picked} onHover={focus.hover} onPick={focus.pick} insets={insets} />
+  const chosen = trips.find((x) => x.name === focus.picked)
+  const track = useQuery({ queryKey: ['trips', 'track', chosen?.name], queryFn: ({ signal }) => api.trips.track(chosen!.name, signal), enabled: !!chosen, staleTime: STALE.board, refetchInterval: chosen?.status === 'Dispatched' ? CALM : false }).data
+  return <RouteMap view={data.kpi.fromDate} origin={origin} routes={routes} vehicles={vehicles} track={chosen ? track : undefined} focus={focus.hovered ?? focus.picked} picked={focus.picked} onHover={focus.hover} onPick={focus.pick} insets={insets} />
 }
 
 const nextStop = (x: DayTrip) => {

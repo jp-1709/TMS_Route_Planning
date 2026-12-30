@@ -20,6 +20,7 @@ import { minutesBetween } from '@/lib/time'
 import { api } from '@/services/api'
 import { errorMessage } from '@/services/errors'
 import type { TripModel, TripStopModel } from '@/services/models'
+import ChangeForm from './change-form'
 import { CancelForm, CloseForm, DispatchForm, StopForm } from './forms'
 import { tripQuery, useLoadCheck, useTripStep } from './queries'
 import { Late, TripBadge } from './trip-status'
@@ -36,7 +37,7 @@ export function TripPage({ id, tab, onTab }: { id: string; tab?: TripTab; onTab:
   return <Trip trip={data} tab={tab ?? (data.status === 'Planned' || data.status === 'Loading' ? 'loading' : 'stops')} onTab={onTab} />
 }
 
-type FormName = 'dispatch' | 'close' | 'cancel' | 'sheet'
+type FormName = 'dispatch' | 'close' | 'cancel' | 'sheet' | 'change'
 function Trip({ trip, tab, onTab }: { trip: TripModel; tab: TripTab; onTab: (t?: TripTab) => void }) {
   const [form, setForm] = useState<FormName | null>(null)
   const [stop, setStop] = useState<string | null>(null)
@@ -72,6 +73,7 @@ function Trip({ trip, tab, onTab }: { trip: TripModel; tab: TripTab; onTab: (t?:
               <MenuItem danger onSelect={() => setForm('cancel')}><Ban /> {t('Cancel trip…')}</MenuItem>
             </Menu>
           )}
+          {status === 'Dispatched' && import.meta.env.VITE_API_MODE === 'live' && <Button onClick={() => setForm('change')}>{t('Change trip')}</Button>}
           <span className="max-sm:hidden">{main}</span>
         </header>
         {failure && <p role="alert" className="mx-4 mb-3 rounded-md bg-danger-bg px-3 py-2 text-danger">{errorMessage(failure)}</p>}
@@ -114,6 +116,7 @@ function Trip({ trip, tab, onTab }: { trip: TripModel; tab: TripTab; onTab: (t?:
         </div>
       </div>
       {main && <footer className="grid border-t bg-surface p-3 sm:hidden [&_button]:h-12">{main}</footer>}
+      {form === 'change' && <ChangeForm trip={trip} onClose={closeForm} />}
       {form === 'dispatch' && <DispatchForm trip={trip} onClose={closeForm} />}
       {form === 'close' && <CloseForm trip={trip} onClose={closeForm} />}
       {form === 'cancel' && <CancelForm trip={trip} onClose={closeForm} />}

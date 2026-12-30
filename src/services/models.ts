@@ -30,6 +30,9 @@ export interface OrderRow {
   status: OrderStatus
   planId: string | null
   tripId: string | null
+  /** Empty when the order did not come from the warehouse. */
+  warehouseOrder: string
+  warehouseStatus: string
 }
 
 export interface OrderLine {
@@ -167,6 +170,7 @@ export type TripModel = Omit<Camel<Trip>, 'stops' | 'plan' | 'driver' | 'loaded'
   driver: Camel<TripDetailDoc['driver']>
   lastOdometer: number | null
   loaded: string[]
+  notes?: string[]
   /** The load list, last stop first. */
   load: LoadStop[]
   activity: ActivityEntry[]
@@ -176,6 +180,8 @@ export interface StopRecord {
   actualArrival: string
   actualDeparture: string
   note: string
+  /** Who signed for the goods. ERPNext needs it to verify the proof of delivery. */
+  receivedBy?: string
   /** Lines that were not delivered in full, by position in their order. */
   short: { order: string; line: number; qty: number }[]
 }

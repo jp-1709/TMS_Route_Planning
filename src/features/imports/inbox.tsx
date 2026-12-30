@@ -28,7 +28,7 @@ const ISSUE: Record<BatchIssue['code'], string> = {
 
 export function WmsInbox() {
   const client = useQueryClient()
-  const demo = useSession().data?.demo
+  const { demo, live } = useSession().data ?? {}
   const [fix, setFix] = useState<Fix & { batch: string }>()
   // Polling pauses by itself while the browser tab is hidden.
   const { data, error, refetch, isFetching } = useQuery({ queryKey: keys.importFeed, queryFn: () => api.imports.feed(50), refetchInterval: 30_000, staleTime: 0 })
@@ -60,7 +60,7 @@ export function WmsInbox() {
       <RefreshBar active={isFetching && !!data} />
       <div className="mx-auto max-w-5xl px-4 pb-8">
         <div className="mb-3 flex flex-wrap items-center gap-2">
-          <p className="me-auto text-muted">{t('Batches arrive by themselves when picking is finalized. This list refreshes every 30 seconds.')}</p>
+          <p className="me-auto text-muted">{live ? t('Uploaded Excel files are listed here. Warehouse orders arrive in Orders when Send to Distribution is pressed on the wave.') : t('Batches arrive by themselves when picking is finalized. This list refreshes every 30 seconds.')}</p>
           {demo && (
             <>
               <Button size="sm" disabled={send.isPending} onClick={() => send.mutate(false)}>{t('Demo: receive a batch')}</Button>
@@ -73,7 +73,7 @@ export function WmsInbox() {
         ) : !data ? (
           <div className="space-y-2">{[0, 1, 2, 3].map((i) => <Skeleton key={i} className="h-16 w-full" />)}</div>
         ) : !data.length ? (
-          <EmptyState icon={Inbox} title={t('No batches yet')} text={t('Finalized picking from the warehouse system will appear here.')} />
+          <EmptyState icon={Inbox} title={t('No batches yet')} text={live ? t('Upload an Excel file to see it here.') : t('Finalized picking from the warehouse system will appear here.')} />
         ) : (
           <ul className="divide-y rounded-lg border bg-surface">
             {data.map((b) => <Batch key={b.name} batch={b} busy={retry.isPending && retry.variables === b.name} onRetry={() => retry.mutate(b.name)} onFix={(f) => setFix({ ...f, batch: b.name })} />)}

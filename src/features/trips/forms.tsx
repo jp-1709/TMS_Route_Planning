@@ -94,15 +94,17 @@ export function StopForm({ trip, stop, onClose }: { trip: TripModel; stop: TripS
   const [departure, setDeparture] = useState(() => stop.actualDeparture?.slice(11, 16) ?? '')
   const [result, setResult] = useState<Result>(stop.outcome ? OF[stop.outcome] : 'all')
   const [note, setNote] = useState(stop.note ?? '')
+  const [receivedBy, setReceivedBy] = useState('')
   const [got, setGot] = useState<Record<string, string>>(() => Object.fromEntries(stop.orders.flatMap((o) => o.items.flatMap((l, i) => (l.delivered !== null && l.delivered < l.qty ? [[`${o.id} ${i}`, String(l.delivered)]] : [])))))
   const lines = stop.orders.flatMap((o) => o.items.map((l, i) => ({ ...l, order: o.id, line: i, key: `${o.id} ${i}` })))
   const amount = (l: (typeof lines)[number]) => (result === 'all' ? l.qty : result === 'none' ? 0 : Math.min(l.qty, number(got[l.key] ?? '') ?? l.qty))
   const delivered = lines.reduce((n, l) => n + amount(l), 0)
   const actualArrival = arrival && timeAfter(arrival, start)
   const actualDeparture = departure && timeAfter(departure, actualArrival || start)
-  const args = { outlet: stop.outlet, actualArrival, actualDeparture, note, short: lines.filter((l) => amount(l) < l.qty).map((l) => ({ order: l.order, line: l.line, qty: amount(l) })) }
-  const step = useTripStep(trip.name, api.trips.recordStop, () => {
+  const args = { outlet: stop.outlet, actualArrival, actualDeparture, note, receivedBy: receivedBy.trim() || undefined, short: lines.filter((l) => amount(l) < l.qty).map((l) => ({ order: l.order, line: l.line, qty: amount(l) })) }
+  const step = useTripStep(trip.name, api.trips.recordStop, (saved) => {
     toast.success(t('{0} recorded', stop.outletName))
+    for (const n of saved.notes ?? []) toast.warning(n)
     onClose()
   })
   const own = stopErrors(snakeDoc({ actualArrival, actualDeparture, note }), start, stop.qty, delivered)
@@ -139,6 +141,7 @@ export function StopForm({ trip, stop, onClose }: { trip: TripModel; stop: TripS
           {errors.at('short') && <p role="alert" className="mt-1.5 text-xs text-danger">{errors.at('short')}</p>}
         </div>
       )}
+      {result !== 'none' && <Field label={t('Received by')} className="mt-3">{(p) => <Input {...p} autoComplete="off" value={receivedBy} onChange={(e) => setReceivedBy(e.target.value)} />}</Field>}
       <p className="mt-3 text-sm" aria-live="polite">{t('Delivered quantity: {0} of {1}', fmtInt(delivered), fmtInt(stop.qty))}</p>
       <Field label={t('Note')} required={result !== 'all'} error={errors.at('note')} className="mt-3">{(p) => <Textarea {...p} value={note} onChange={(e) => setNote(e.target.value)} />}</Field>
       <Failure error={step.error} fields={['actualArrival', 'actualDeparture', 'note', 'short']} />

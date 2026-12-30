@@ -23,10 +23,12 @@ export interface ImportState {
   /** Goes up when many lines changed at once, so the grid picks its rows again. */
   version: number
   created: number
+  /** Saved, but an approval in ERPNext is needed before they show as orders. */
+  waiting: number
   failed: { name: string; message: string }[]
   stopped?: boolean
 }
-const START: ImportState = { step: 'pick', filename: '', mapping: {}, lines: [], version: 0, created: 0, failed: [] }
+const START: ImportState = { step: 'pick', filename: '', mapping: {}, lines: [], version: 0, created: 0, waiting: 0, failed: [] }
 
 /**
  * The running import. It lives outside the screen, so opening another page and coming back loses nothing.
@@ -146,6 +148,7 @@ export async function commit(client: QueryClient) {
   const orders = await service!.ready()
   const created: string[] = []
   const failed: ImportState['failed'] = []
+  let waiting = 0
   let error: string | undefined
   try {
     for (let i = 0; i < orders.length && !signal.aborted; i += CHUNK) {
@@ -153,6 +156,7 @@ export async function commit(client: QueryClient) {
       const block = orders.slice(i, i + CHUNK)
       const r = await api.imports.commit(upload, filename, block)
       failed.push(...r.failed)
+      waiting += r.waiting?.length ?? 0
       const refused = new Set(r.failed.map((f) => f.name))
       created.push(...block.map((o) => o.reference).filter((ref) => !refused.has(ref)))
     }
@@ -161,7 +165,7 @@ export async function commit(client: QueryClient) {
   }
   const { lines, result } = await service!.drop(created)
   importStore.set((s) => ({
-    ...s, step: 'done', busy: undefined, lines, result, error, failed, version: s.version + 1, created: s.created + created.length, stopped: signal.aborted && created.length < orders.length,
+    ...s, step: 'done', busy: undefined, lines, result, error, failed, version: s.version + 1, created: s.created + created.length, waiting: s.waiting + waiting, stopped: signal.aborted && created.length < orders.length,
   }))
   for (const queryKey of [keys.imports, keys.orders.all, keys.attention]) void client.invalidateQueries({ queryKey })
 }

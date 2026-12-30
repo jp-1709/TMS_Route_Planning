@@ -26,6 +26,8 @@ function head(o: OrderHead, lines: number): OrderRow {
     status: o.status,
     planId: o.plan ?? null,
     tripId: o.trip ?? null,
+    warehouseOrder: o.warehouse_order ?? '',
+    warehouseStatus: o.warehouse_status ?? '',
   }
 }
 

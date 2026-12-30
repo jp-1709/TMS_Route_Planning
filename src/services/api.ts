@@ -304,7 +304,7 @@ const imports = {
     return known
   },
   commit: (upload: string, filename: string, orders: ImportOrder[]) =>
-    call<{ created: string[]; failed: { name: string; message: string }[] }>('imports.commit_orders', {
+    call<{ created: string[]; failed: { name: string; message: string }[]; waiting?: string[] }>('imports.commit_orders', {
       upload,
       filename,
       orders: orders.map((o) => ({
@@ -333,6 +333,7 @@ export interface PlanQuery {
 }
 const PLAN_SORT: Record<string, keyof PlanSummaryDoc> = { name: 'plan_name', date: 'movement_date', status: 'status', trips: 'trips', jobs: 'selected', volume: 'volume_utilization', weight: 'weight_utilization', distance: 'distance_km', by: 'created_by' }
 
+const withLimit = (ctx: BoardModel['ctx'], signAbove?: number) => (signAbove ? { ...ctx, rules: { ...ctx.rules, signAbove } } : ctx)
 const toBoard = (d: PlanBoardDoc): BoardModel => {
   const outlets = d.outlets.map((o) => parse(outletSchema, o, 'outlet'))
   const vehicles = new Map(d.vehicles.map((v) => [v.name, parse(vehicleSchema, v, 'vehicle')]))
@@ -340,7 +341,7 @@ const toBoard = (d: PlanBoardDoc): BoardModel => {
   const p = d.plan
   return {
     id: p.name, name: p.plan_name, date: p.movement_date, status: p.status, modified: p.modified ?? '', cancelReason: p.cancel_reason,
-    ctx: toContext(d.orders, outlets, d.warehouse, p),
+    ctx: withLimit(toContext(d.orders, outlets, d.warehouse, p), p.sign_above),
     trucks: p.vehicles.filter((v) => vehicles.has(v)).map((v) => toTruck(vehicles.get(v)!, drivers.get(p.drivers[p.vehicles.indexOf(v)] ?? ''), d.blocked[v])),
     selected: p.orders,
     layout: toLayout(d.trips, p.unassigned),
@@ -423,13 +424,21 @@ const toTrip = (d: TripDetailDoc): TripModel => {
     }
   })
   return {
-    ...camelDoc(x), stops, plan: camelDoc(d.plan), truck: camelDoc(d.vehicle), driver: camelDoc(d.driver), lastOdometer: d.last_odometer, activity: d.activity, loaded: x.loaded ?? [], modified: x.modified ?? '',
+    ...camelDoc(x), stops, plan: camelDoc(d.plan), truck: camelDoc(d.vehicle), driver: camelDoc(d.driver), lastOdometer: d.last_odometer, activity: d.activity, notes: d.notes, loaded: x.loaded ?? [], modified: x.modified ?? '',
     load: loadList(stops.map((s) => ({ outlet: s.outlet, name: s.outletName, lines: s.orders.flatMap((o) => o.items) }))),
   }
 }
 export interface TripRef {
   name: string
   modified: string
+}
+export interface TripChange {
+  change_type: 'Truck or Driver' | 'Add Order' | 'Remove Order' | 'Stop Order'
+  reason: string
+  job?: string
+  vehicle?: string
+  driver?: string
+  outlets?: string[]
 }
 const tripStep = async ({ name, modified }: TripRef, method: string, args: object = {}) => toTrip(await call<TripDetailDoc>(`trips.${method}`, { trip: name, modified, ...args }))
 const trips = {
@@ -445,8 +454,12 @@ const trips = {
   check: async (id: string, keys: string[], on: boolean) => (await call<{ loaded: string[] }>('trips.check', { trip: id, keys, on })).loaded,
   dispatch: (ref: TripRef, d: { actualStart: string; startOdometer: number | null }) => tripStep(ref, 'dispatch', snakeDoc(d)),
   recordStop: (ref: TripRef, s: StopRecord) => tripStep(ref, 'record_stop', snakeDoc(s)),
+  /** Where the truck of a trip has been, as [longitude, latitude, time]. */
+  track: async (trip: string, signal?: AbortSignal) => (await call<[number, number, string][]>('trips.track', { trip }, { signal })).map(([lng, lat]): [number, number] => [lng, lat]),
   close: (ref: TripRef, c: { actualEnd: string; endOdometer: number | null; delayReason?: string; delayNote?: string }) => tripStep(ref, 'close', snakeDoc(c)),
   cancel: (ref: TripRef, reason: string) => tripStep(ref, 'cancel', { reason }),
+  /** Truck, driver, orders or stop order of a trip that left. It applies at once for a manager, otherwise it waits for approval. */
+  change: ({ name, modified }: TripRef, c: TripChange) => call<{ change: string; approved: boolean }>('trips.change', { trip: name, modified, ...c }),
 }
 
 export interface ReportQuery {

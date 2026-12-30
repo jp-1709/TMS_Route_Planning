@@ -213,7 +213,7 @@ export function attention(db: MockDb, today: string, clock: string) {
   out.push(...openTrips(db, today, clock), ...tripAlerts(db, today))
   const held = db.importBatches.filter((b) => b.status === 'Needs fix').length
   if (held) out.push({ kind: 'import', count: held })
-  const trucks = db.vehicles.filter((v) => bad(expiryState(v.audit_expiry, today))).length
+  const trucks = db.vehicles.filter((v) => !(v.audit_optional && !v.audit_expiry) && bad(expiryState(v.audit_expiry, today))).length
   if (trucks) out.push({ kind: 'vehicle_expiry', count: trucks })
   const licences = db.drivers.filter((d) => d.status !== 'Inactive' && bad(expiryState(d.licence_expiry, today))).length
   if (licences) out.push({ kind: 'driver_expiry', count: licences })

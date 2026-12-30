@@ -14,6 +14,7 @@ interface Source {
   optional?: boolean
 }
 
+const RULE_FIELDS = ['average_speed_kmh', 'minutes_per_stop', 'minutes_per_unit', 'max_jobs_per_trip', 'fill_percent', 'driver_shift_start', 'driver_shift_end', 'overnight', 'delivery_from', 'delivery_to']
 const STAMPS = ['name', 'owner', 'creation', 'modified', 'docstatus']
 export const SOURCES: readonly Source[] = [
   {
@@ -23,26 +24,30 @@ export const SOURCES: readonly Source[] = [
     filters: [['docstatus', '>', 0]],
   },
   {
-    doctype: 'Transport Request', optional: true, fields: ['customer_reference', 'external_reference'],
+    doctype: 'Transport Request', optional: true, fields: ['customer_reference', 'external_reference', 'source_doctype', 'source_document'],
     children: [{ field: 'items', doctype: 'Transport Request Item', fields: ['item', 'item_description', 'quantity', 'number_of_packages', 'gross_weight', 'volume'] }],
   },
+  // The warehouse order a transport job was sent from.
+  { doctype: 'WMS Shipment Order', optional: true, fields: ['operational_status'], filters: [['docstatus', '<', 2]] },
   {
     doctype: 'Transport Trip',
-    fields: ['trip_status', 'vehicle', 'driver', 'origin', 'planned_start', 'planned_end', 'planned_distance', 'actual_start', 'actual_end', 'actual_distance', 'odometer_start', 'odometer_end', 'allocated_weight', 'allocated_volume', 'interrupted_reason', 'route_plan_run'],
+    fields: ['trip_status', 'vehicle', 'driver', 'origin', 'planned_start', 'planned_end', 'planned_distance', 'actual_start', 'actual_end', 'actual_distance', 'odometer_start', 'odometer_end', 'allocated_weight', 'allocated_volume', 'interrupted_reason', 'route_plan_run',
+      'tms_loading_started_at', 'tms_app_dispatched_at', 'tms_app_closed_at', 'tms_delay_reason', 'tms_delay_note', 'tms_cancel_reason', 'tms_loaded_lines'],
     children: [
       { field: 'stops', doctype: 'Transport Trip Stop', fields: ['stop_type', 'location', 'transport_job', 'stop_status', 'planned_arrival', 'planned_departure', 'actual_arrival', 'actual_departure', 'failure_reason'] },
       { field: 'allocations', doctype: 'Transport Trip Allocation', fields: ['transport_job', 'allocation_status', 'number_of_packages'] },
     ],
   },
   {
-    doctype: 'Route Plan Run', optional: true, fields: ['plan_date', 'company', 'status', 'plan_start', 'depot_location'],
+    doctype: 'Route Plan Run', optional: true, fields: ['plan_name', 'plan_type', 'plan_date', 'company', 'status', 'plan_start', 'depot_location', 'cancel_reason', ...RULE_FIELDS],
     children: [
       { field: 'jobs', doctype: 'Route Plan Job', fields: ['transport_job'] },
-      { field: 'vehicles', doctype: 'Route Plan Vehicle', fields: ['vehicle', 'driver'] },
-      { field: 'results', doctype: 'Route Plan Result Stop', fields: ['vehicle', 'sequence', 'stop_type', 'location', 'reference_name', 'planned_arrival', 'planned_departure', 'leg_distance_km'] },
+      { field: 'vehicles', doctype: 'Route Plan Vehicle', fields: ['vehicle', 'driver', 'overload_reason', 'overload_by'] },
+      { field: 'results', doctype: 'Route Plan Result Stop', fields: ['vehicle', 'sequence', 'stop_type', 'location', 'reference_name', 'planned_arrival', 'planned_departure', 'leg_distance_km', 'locked'] },
       { field: 'unassigned', doctype: 'Route Plan Unassigned', fields: ['reference_name', 'reason'] },
     ],
   },
+  { doctype: 'Route Plan Type', optional: true, fields: ['plan_type_name', 'customer', 'warehouse', 'return_to_start', 'check_permits', ...RULE_FIELDS], filters: [['active', '=', 1]] },
   {
     doctype: 'Vehicle',
     fields: ['tms_vehicle_type', 'tms_maximum_weight', 'tms_maximum_volume', 'tms_current_status', 'tms_default_driver', 'tms_temperature_controlled', 'tms_telematics_vehicle_id', 'tms_last_position_at', 'tms_last_position_lat', 'tms_last_position_lng', 'tms_approved_customers', 'last_odometer'],

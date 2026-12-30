@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { api, setTransport } from '@/services/api'
+import { evaluateRoute } from '@/domain/planning'
 import { ConflictError } from '@/services/errors'
 import { createLiveClient, toLiveError } from '@/services/live/client'
 import { createLiveTransport } from '@/services/liveTransport'
@@ -14,9 +15,11 @@ const job = (name: string, more: object = {}) => row(name, { job_date: '2026-12-
 function site() {
   const tables: Record<string, Row[]> = {
     'Transport Job': [job('J1'), job('J2'), job('J3', { operational_status: 'Completed' }), job('J4', { destination: 'NOWHERE' })],
-    'Transport Request': [row('R-J1', { customer_reference: 'PO-1' })],
+    'Transport Request': [row('R-J1', { customer_reference: 'PO-1', source_doctype: 'WMS Shipment Order', source_document: 'WSO-1' })],
+    'WMS Shipment Order': [row('WSO-1', { operational_status: 'Outbound In Progress' })],
     'Transport Trip': [row('T1', { trip_status: 'In Transit', vehicle: 'V1', driver: 'D1', origin: 'DC', planned_start: '2026-12-02 06:00:00', planned_end: '2026-12-02 10:00:00', allocated_weight: 1000, allocated_volume: 5, route_plan_run: null })],
     'Route Plan Run': [row('P1', { docstatus: 0, plan_date: '2026-12-02', company: 'ILS', status: 'Solved', plan_start: '2026-12-02 06:00:00', depot_location: 'DC' })],
+    'Route Plan Type': [],
     Vehicle: [row('V1', { docstatus: 0, tms_active: 1, tms_vehicle_type: 'BOX', tms_maximum_weight: 2000, tms_maximum_volume: 10, tms_current_status: 'Available', tms_last_position_lat: 23.5, tms_last_position_lng: 58, tms_last_position_at: T1 }), row('V2', { docstatus: 0, tms_active: 1, tms_vehicle_type: 'BOX', tms_maximum_weight: 2000, tms_maximum_volume: 10 })],
     'Transport Vehicle Type': [row('BOX', { standard_cost_per_km: 2 })],
     Driver: [row('D1', { full_name: 'Said', status: 'Active', expiry_date: '2030-01-01', tms_shift_start_time: '6:30:00' })],
@@ -43,18 +46,24 @@ function site() {
       const body = JSON.parse(init.body as string) as Record<string, unknown>
       expect(init.headers).toMatchObject({ 'X-Frappe-CSRF-Token': 'tok' })
       writes.push([init.method, decodeURIComponent(pathname), body])
+      if (pathname.endsWith('commit_orders')) {
+        const refs = (body.orders as { reference_number: string }[]).map((o) => o.reference_number)
+        if (refs.includes('DOWN')) return send({ exception: 'TimeoutError: too slow' }, 500)
+        return send({ message: { created: refs.filter((r) => r !== 'BAD'), failed: refs.filter((r) => r === 'BAD').map((name) => ({ name, message: 'Item X is unknown.' })) } })
+      }
       return send({ message: { queued: 0 }, data: { name: 'P2' } })
     }
     if (pathname === '/desk') return send('<script>frappe.csrf_token = "tok";</script>')
     const method = pathname.split('/').at(-1)
     if (method === 'frappe.client.get_time_zone') return send({ message: { time_zone: 'Asia/Muscat' } })
     if (method === 'frappe.auth.get_logged_user') return send({ message: 'a@b.c' })
+    if (method === 'quantbit_routing_optimization.api.plan_side') return send({ message: { manage: true, log: [{ at: '2026-12-02 07:00:00', by: 'a@b.c', text: 'Reopened: late order' }] } })
     if (method === 'quantbit_routing_optimization.api.job_details') return send({ message: { transport_job: searchParams.get('job'), weight: 1000 } })
     const q = { doctype: searchParams.get('doctype')!, fields: JSON.parse(searchParams.get('fields')!) as string[], filters: JSON.parse(searchParams.get('filters')!) as [string, string, unknown][] }
     if (deny.has(q.doctype)) return send({ exc_type: 'PermissionError' }, 403)
     reads.push(q)
     const table = q.fields.find((f) => f.includes('.'))?.split('.')[0]
-    const keep = (r: Row) => q.filters.every(([k, op, v]) => !(k in r) || (op === 'in' ? (v as unknown[]).includes(r[k]) : op === '=' ? r[k] === v : op === '>' ? (r[k] as number) > (v as number) : (r[k] as string) >= (v as string)))
+    const keep = (r: Row) => q.filters.every(([k, op, v]) => !(k in r) || (op === 'in' ? (v as unknown[]).includes(r[k]) : op === '=' ? r[k] === v : op === '>' ? (r[k] as number) > (v as number) : op === '<' ? (r[k] as number) < (v as number) : (r[k] as string) >= (v as string)))
     return send({ message: (table ? lines[table]! : tables[q.doctype]!).filter(keep) })
   })
   vi.stubGlobal('fetch', fetch)
@@ -78,6 +87,11 @@ it('shows transport jobs as orders, with links and status from trips and plans',
   const { rows } = await api.orders.list({ ...all, sort: 'id' })
   expect(rows.map((o) => [o.id, o.reference, o.status, o.planId, o.tripId])).toEqual([['J1', 'PO-1', 'Pending', 'P1', null], ['J2', 'J2', 'Pending', 'P1', null], ['J3', 'J3', 'Completed', null, 'T1'], ['J4', 'J4', 'Pending', 'P1', null]])
   expect((await api.orders.get('J1')).items[0]).toMatchObject({ itemCode: 'I1', qty: 10, weightKg: 1000, cbm: 5 })
+})
+it('takes the cargo type from the items when the job has no temperature class', async () => {
+  s.tables.Item!.push(row('I2', { is_stock_item: 1, disabled: 0, item_name: 'Ice', custom_wms_temperature_class: 'FROZEN' }))
+  s.lines.items!.push({ name: 'R-J1', line: 2, item: 'I2', item_description: 'Ice', quantity: 1, gross_weight: 1, volume: 1 })
+  expect((await api.orders.get('J1')).cargoTypes).toEqual(['Dry', 'Frozen'])
 })
 it('converts units of items and reads empty coordinates as missing', async () => {
   expect((await api.items.get('I1'))).toMatchObject({ lengthCm: 30, widthCm: 20, heightCm: 10, weightKg: 0.5, cbm: 0.006 })
@@ -134,23 +148,69 @@ it('saves only the changed fields, with the timestamp the user saw', async () =>
   await api.items.update({ id: 'I1', modified: T1 }, { heightCm: 20, weightKg: 1 })
   expect(s.writes[0]![2]).toEqual({ custom_wms_height: 200, weight_per_unit: 1000, weight_uom: 'Gram', custom_wms_unit_volume: 0.012, modified: T1 })
 })
+const order = (reference: string) => ({ reference, outlet: 'OUT', date: '2026-12-03', category: 'Delivery' as const, service: '', source: 'DC', addressType: '', remarks: '', lines: [{ item: 'I1', qty: 2 }] })
+it('imports in small blocks and keeps what was saved when a later block fails', async () => {
+  const names = Array.from({ length: 12 }, (_, i) => `R${i}`)
+  const ok = await api.imports.commit('XLS-1', 'a.xlsx', [...names, 'BAD'].map(order))
+  expect(ok).toEqual({ created: names, failed: [{ name: 'BAD', message: 'Item X is unknown.' }], waiting: [] })
+  expect(s.writes.map(([, path, body]) => [path, (body.orders as unknown[]).length])).toEqual([['/api/method/quantbit_3pl.ils_tms.order_import.commit_orders', 10], ['/api/method/quantbit_3pl.ils_tms.order_import.commit_orders', 3]])
+  const half = await api.imports.commit('XLS-2', 'a.xlsx', [...names.slice(0, 10), 'DOWN', 'LATER'].map(order))
+  expect([half.created.length, half.failed.map((f) => f.name)]).toEqual([10, ['DOWN', 'LATER']])
+  await expect(api.imports.commit('XLS-3', 'a.xlsx', [order('DOWN')])).rejects.toMatchObject({ kind: 'server' })
+})
+it('shows how far the warehouse is with an order', async () => {
+  expect(await api.orders.get('J1')).toMatchObject({ warehouseOrder: 'WSO-1', warehouseStatus: 'Outbound In Progress' })
+  expect((await api.orders.get('J2')).warehouseStatus).toBe('')
+})
 it('refuses what ERPNext cannot take yet and sends nothing', async () => {
   await expect(api.resources.vehicles.update({ name: 'V1', modified: T1 }, { payloadT: 3, status: 'Maintenance' })).rejects.toMatchObject({ kind: 'validation', fields: { status: expect.any(String) as string } })
   await expect(api.orders.cancel([{ id: 'J1', modified: T1 }], 'x')).rejects.toMatchObject({ kind: 'validation' })
-  await expect(api.trips.startLoading({ name: 'T1', modified: T1 })).rejects.toMatchObject({ kind: 'validation' })
   expect(s.writes).toEqual([])
 })
-it('solves, moves one job and accepts through the optimizer', async () => {
+it('sends the steps of a trip to ERPNext', async () => {
+  await api.trips.startLoading({ name: 'T1', modified: T1 })
+  await api.trips.cancel({ name: 'T1', modified: T1 }, 'Truck not needed')
+  const prefix = '/api/method/quantbit_3pl.ils_tms.trip_actions.'
+  expect(s.writes).toEqual([['POST', `${prefix}start_loading`, { trip: 'T1', modified: T1 }], ['POST', `${prefix}cancel`, { trip: 'T1', modified: T1, reason: 'Truck not needed' }]])
+})
+it('solves, stores the planner\'s layout, and accepts, overrides and cancels through the optimizer', async () => {
   const ref = { id: 'P1', modified: T1 }
   const { layout } = await api.planning.generate(ref)
+  const trips = [{ vehicle: 'V2', stops: [{ outlet: 'OUT', jobs: ['J2', 'J1'], locked: true }] }]
+  await api.planning.save(ref, { trips, unassigned: layout.unassigned })
+  await api.planning.override(ref, 'V1', 'Asked by the client')
   await api.planning.finalize(ref)
-  const [first] = layout.trips
-  await api.planning.save(ref, { ...layout, trips: [{ ...first!, stops: [{ outlet: 'OUT', jobs: ['J1'] }] }, { vehicle: 'V2', stops: [{ outlet: 'OUT', jobs: ['J2'] }] }] })
+  await api.planning.cancel(ref, 'Not needed')
   const prefix = '/api/method/quantbit_routing_optimization.api.'
-  expect(s.writes).toEqual([['POST', `${prefix}solve_plan`, { name: 'P1' }], ['POST', `${prefix}accept_plan`, { name: 'P1' }], ['POST', `${prefix}move_job`, { name: 'P1', job: 'J2', vehicle: 'V2' }]])
-  await expect(api.planning.save(ref, { trips: [{ ...first!, stops: [{ outlet: 'OUT', jobs: ['J2', 'J1'] }] }], unassigned: layout.unassigned })).rejects.toMatchObject({ kind: 'validation' })
+  expect(s.writes).toEqual([
+    ['POST', `${prefix}solve_plan`, { name: 'P1' }], ['POST', `${prefix}save_layout`, { name: 'P1', modified: T1, trips: [{ vehicle: 'V2', stops: [{ orders: ['J2', 'J1'], locked: 1 }] }] }],
+    ['POST', `${prefix}allow_overload`, { name: 'P1', modified: T1, vehicle: 'V1', reason: 'Asked by the client' }], ['POST', `${prefix}accept_plan`, { name: 'P1', modified: T1 }], ['POST', `${prefix}cancel_plan`, { name: 'P1', modified: T1, reason: 'Not needed' }],
+  ])
   await expect(api.planning.finalize({ id: 'P1', modified: 'older' })).rejects.toBeInstanceOf(ConflictError)
-  expect(s.writes).toHaveLength(3)
+  expect(s.writes).toHaveLength(5)
+})
+it('reads the rules, rights and history of a plan, and signs off loads above its limit', async () => {
+  Object.assign(s.tables['Route Plan Run']![0]!, { plan_name: 'Monday', plan_type: 'Daily', fill_percent: 50, average_speed_kmh: 55, driver_shift_start: '5:00:00', driver_shift_end: '18:00:00' })
+  const board = await api.planning.board('P1')
+  expect(board).toMatchObject({ name: 'Monday', canOverride: true, ctx: { rules: { averageSpeedKmh: 55, driverShiftStart: '05:00', driverShiftEnd: '18:00', overnight: false, signAbove: 0.5 } } })
+  expect(board.activity[0]).toMatchObject({ text: 'Reopened: late order' })
+  const issues = () => evaluateRoute(board.ctx, board.trucks.find((x) => x.id === 'V1')!, board.layout.trips[0]!.stops).issues.filter((i) => i.level !== 'warn').map((i) => [i.level, i.code])
+  expect(issues()).toEqual([['over', 'weight'], ['over', 'volume']])
+  board.trucks.find((x) => x.id === 'V1')!.kg = 1500
+  expect(issues()).toContainEqual(['block', 'weight'])
+})
+it('frees the jobs of a cancelled plan', async () => {
+  Object.assign(s.tables['Route Plan Run']![0]!, { status: 'Cancelled', cancel_reason: 'Rain' })
+  expect(await api.planning.board('P1')).toMatchObject({ status: 'Cancelled', selected: [], cancelReason: 'Rain' })
+  expect((await api.orders.get('J1')).planId).toBeNull()
+})
+it('offers plan types as templates and saves a new one', async () => {
+  s.tables['Route Plan Type']!.push(row('Daily', { active: 1, plan_type_name: 'Daily', customer: 'ACME', warehouse: 'DC', fill_percent: 90, minutes_per_stop: 12 }))
+  const [only, ...rest] = await api.resources.templates.list()
+  expect(rest).toEqual([])
+  expect(only).toMatchObject({ name: 'Daily', customer: 'ACME', warehouse: 'DC', fillRatio: 0.9, fixedMinutesPerStop: 12 })
+  await api.resources.templates.update({ name: 'Daily', modified: T1 }, { fillRatio: 0.8 })
+  expect(s.writes).toEqual([['PUT', '/api/resource/Route Plan Type/Daily', { fill_percent: 80, modified: T1 }]])
 })
 
 it('tells a lost sign-in from a missing right, and a duplicate from an edit conflict', () => {

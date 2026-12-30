@@ -64,7 +64,7 @@ function vehicle(r: Row, src: Records, customers: string[], planned: Set<string>
     // ERPNext reads an empty list as "any customer".
     approved_customers: allowed.length ? allowed : customers,
     // The paper that expires first decides.
-    audit_certificate: papers[0] && (str(papers[0].document_number) || str(papers[0].document_type)), audit_expiry: papers[0] && day(papers[0].expiry_date),
+    audit_certificate: papers[0] && (str(papers[0].document_number) || str(papers[0].document_type)), audit_expiry: papers[0] && day(papers[0].expiry_date), audit_optional: true,
     temperature_capability: r.tms_temperature_controlled ? ['Frozen', 'Chiller', 'Ambient', 'Dry', 'Packaging'] : ['Ambient', 'Dry', 'Packaging'], telematics_id: str(r.tms_telematics_vehicle_id) || undefined,
   }
 }
@@ -83,7 +83,12 @@ const TRIP_STATUS: Record<string, TripStatus> = {
   // The truck gave up its load to a recovery trip, which carries the orders on.
   Interrupted: 'Cancelled', Cancelled: 'Cancelled',
 }
-export const tripStatus = (r: Row): TripStatus => (r.docstatus === 2 ? 'Cancelled' : (TRIP_STATUS[str(r.trip_status)] ?? 'Draft'))
+export function tripStatus(r: Row): TripStatus {
+  const status = r.docstatus === 2 ? 'Cancelled' : (TRIP_STATUS[str(r.trip_status)] ?? 'Draft')
+  if (status === 'Planned' && r.tms_loading_started_at) return 'Loading'
+  // ERPNext completes a trip with its last stop. The app keeps it on the road until the end reading is in.
+  return status === 'Completed' && r.tms_app_dispatched_at && !r.tms_app_closed_at ? 'Dispatched' : status
+}
 const DROPS = ['Delivery', 'Container Drop', 'Empty Return']
 
 function outcomeOf(stop: Row, allocation: Row | undefined): StopOutcome | undefined {
@@ -134,7 +139,8 @@ function trip(r: Row, src: Records, outlets: Map<string, Outlet>, jobs: Readonly
     ...stampsOf(r), docstatus: r.docstatus as 0 | 1 | 2, plan: str(r.route_plan_run), vehicle: str(r.vehicle), driver: str(r.driver), status: tripStatus(r), movement_date: planned_start.slice(0, 10),
     volume_utilization: truck?.cbm ? round(cbm / truck.cbm, 4) : 0, weight_utilization: truck?.payload_t ? round(kg / truck.payload_t / 1000, 4) : 0, total_cbm: cbm, total_weight_kg: kg,
     planned_distance_km: num(r.planned_distance), actual_distance_km: some(r.actual_distance) ?? (from && to && to > from ? to - from : undefined), planned_start, planned_end, actual_start: wall(r.actual_start), actual_end: wall(r.actual_end),
-    start_odometer: from ?? undefined, end_odometer: to ?? undefined, cancel_reason: r.trip_status === 'Interrupted' ? `Interrupted. ${str(r.interrupted_reason)}`.trim() : undefined, stops,
+    start_odometer: from ?? undefined, end_odometer: to ?? undefined, cancel_reason: r.trip_status === 'Interrupted' ? `Interrupted. ${str(r.interrupted_reason)}`.trim() : str(r.tms_cancel_reason) || undefined,
+    delay_reason: str(r.tms_delay_reason) || undefined, loading_started_at: wall(r.tms_loading_started_at), warehouse: str(r.origin) || undefined, delay_note: str(r.tms_delay_note) || undefined, loaded: JSON.parse(str(r.tms_loaded_lines) || '[]') as string[], stops,
   }
 }
 
@@ -142,9 +148,10 @@ const ORDER_STATUS: Record<string, OrderStatus> = { Dispatched: 'In Transit', 'I
 
 /** The cargo of a job. A request with one job shows its own lines, otherwise the job is one line. */
 function linesOf(r: Row, src: Records, alone: boolean): DistributionOrderItem[] {
-  const cargo = cargoOf(r.temperature_class)
+  // A job that mixes temperatures has no class of its own. Then each item tells what it is.
+  const cargo = (code: unknown) => cargoOf(r.temperature_class || src.table('Item').get(str(code))?.custom_wms_temperature_class)
   const line = (code: unknown, description: string, qty: number, kg: number, cbm: number): DistributionOrderItem => ({
-    item_code: str(code), description, qty, cargo_type: cargo, weight_kg: qty && kg ? round(kg / qty, 4) : null, cbm: qty && cbm ? round(cbm / qty, 6) : null,
+    item_code: str(code), description, qty, cargo_type: cargo(code), weight_kg: qty && kg ? round(kg / qty, 4) : null, cbm: qty && cbm ? round(cbm / qty, 6) : null,
   })
   const rows = src.children('Transport Request Item', str(r.transport_request))
   if (alone && rows.length) return rows.map((x) => line(x.item, str(x.item_description), num(x.quantity) || num(x.number_of_packages), num(x.gross_weight), num(x.volume)))
@@ -161,6 +168,20 @@ export const RULES: PlanRuleFields = {
   fill_ratio: 1, average_speed_kmh: 40, max_jobs_per_trip: 50, overnight: true, driver_shift_start: '06:00', driver_shift_end: '23:59', address_window_start: '00:00', address_window_end: '23:59', fixed_minutes_per_stop: 15, variable_minutes_per_unit: 0,
 }
 
+/** The rules kept on a plan or a plan type. A blank one falls back to the optimizer's own figure. */
+const rulesOf = (r: Row): PlanRuleFields => ({
+  fill_ratio: num(r.fill_percent) / 100 || RULES.fill_ratio, average_speed_kmh: num(r.average_speed_kmh) || RULES.average_speed_kmh, max_jobs_per_trip: num(r.max_jobs_per_trip) || RULES.max_jobs_per_trip,
+  overnight: r.driver_shift_end ? !!r.overnight : RULES.overnight, driver_shift_start: clockTime(r.driver_shift_start, str(r.plan_start).slice(11, 16) || RULES.driver_shift_start), driver_shift_end: clockTime(r.driver_shift_end, RULES.driver_shift_end),
+  address_window_start: clockTime(r.delivery_from, RULES.address_window_start), address_window_end: clockTime(r.delivery_to, RULES.address_window_end), fixed_minutes_per_stop: num(r.minutes_per_stop) || RULES.fixed_minutes_per_stop, variable_minutes_per_unit: num(r.minutes_per_unit),
+})
+/** One rule as ERPNext keeps it. */
+export const RULE_TO_ERP: { [K in keyof PlanRuleFields]: (v: unknown) => object } = {
+  fill_ratio: (v) => ({ fill_percent: round(Number(v) * 100, 2) }), average_speed_kmh: (v) => ({ average_speed_kmh: v }), max_jobs_per_trip: (v) => ({ max_jobs_per_trip: v }), overnight: (v) => ({ overnight: v ? 1 : 0 }),
+  driver_shift_start: (v) => ({ driver_shift_start: `${v as string}:00` }), driver_shift_end: (v) => ({ driver_shift_end: `${v as string}:00` }), address_window_start: (v) => ({ delivery_from: `${v as string}:00` }), address_window_end: (v) => ({ delivery_to: `${v as string}:00` }),
+  fixed_minutes_per_stop: (v) => ({ minutes_per_stop: v }), variable_minutes_per_unit: (v) => ({ minutes_per_unit: v }),
+}
+export const rulesToErp = (p: PlanRuleFields): object => Object.assign({}, ...(Object.keys(RULE_TO_ERP) as (keyof PlanRuleFields)[]).map((k) => RULE_TO_ERP[k](p[k])))
+
 export interface LiveDb extends MockDb {
   /** Last known place of each truck, from its telematics unit. */
   positions: Map<string, NonNullable<DayTripDoc['position']>>
@@ -170,6 +191,7 @@ export interface LiveDb extends MockDb {
 export function buildDb(src: Records): LiveDb {
   const jobs = src.table('Transport Job')
   const requests = src.table('Transport Request')
+  const picked = src.table('WMS Shipment Order')
   const customers = [...new Set([...jobs.values()].map((j) => str(j.customer)).filter(Boolean))].sort()
   const outlets = new Map([...src.table('Logistics Location').values()].map((r) => [r.name, outlet(r)]))
   const tripRows = [...src.table('Transport Trip').values()]
@@ -190,9 +212,14 @@ export function buildDb(src: Records): LiveDb {
   const plans = [...src.table('Route Plan Run').values()].sort((a, b) => (a.name < b.name ? -1 : 1)).map((r): Plan => {
     const fleet = src.children('Route Plan Vehicle', r.name).filter((x) => vehicles.has(str(x.vehicle)))
     const accepted = r.status === 'Accepted'
-    const chosen = new Set(src.children('Route Plan Job', r.name).map((x) => str(x.transport_job)).filter((id) => jobs.has(id)))
-    const mine = accepted ? (liveTrips.get(r.name) ?? []) : proposed(r, src, outlets, vehicles, jobs, chosen)
+    const cancelled = r.status === 'Cancelled' || r.docstatus === 2
+    const chosen = new Set((cancelled ? [] : src.children('Route Plan Job', r.name)).map((x) => str(x.transport_job)).filter((id) => jobs.has(id)))
+    const mine = cancelled ? [] : accepted ? (liveTrips.get(r.name) ?? []) : proposed(r, src, outlets, vehicles, jobs, chosen)
     if (!accepted) trips.push(...mine)
+    for (const v of fleet) {
+      const one = v.overload_reason && mine.find((x) => x.vehicle === v.vehicle)
+      if (one) Object.assign(one, { override_reason: str(v.overload_reason), override_by: str(v.overload_by) })
+    }
     const on = new Set(mine.flatMap((x) => x.stops.flatMap((s) => s.orders)))
     // A trip may have been given more jobs in ERPNext after the plan was accepted.
     const orders = [...new Set([...chosen, ...on])]
@@ -202,12 +229,12 @@ export function buildDb(src: Records): LiveDb {
       return reason ? { order, code: reasonCode(reason), detail: reason } : { order, code: 'not_routed', detail: accepted ? 'Its trip was cancelled or changed in ERPNext' : 'The plan has not been generated yet' }
     })
     const states = mine.map((x) => x.status)
-    const status: PlanStatus = r.docstatus === 2 ? 'Cancelled' : !accepted ? 'Draft' : states.length && states.every((s) => s === 'Completed') ? 'Completed' : states.some((s) => s === 'Dispatched' || s === 'Completed') ? 'Dispatched' : 'Finalized'
+    const status: PlanStatus = cancelled ? 'Cancelled' : !accepted ? 'Draft' : states.length && states.every((s) => s === 'Completed') ? 'Completed' : states.some((s) => s === 'Dispatched' || s === 'Completed') ? 'Dispatched' : 'Finalized'
     for (const id of orders) if (status === 'Draft' || on.has(id)) planOf.set(id, r.name)
     const owners = new Set(orders.map((id) => str(jobs.get(id)!.customer)))
     return {
-      ...stampsOf(r), plan_name: r.name, customer: owners.size === 1 ? [...owners][0]! : '', warehouse: str(r.depot_location) || str(src.children('Route Plan Result Stop', r.name)[0]?.location) || str(jobs.get(orders[0] ?? '')?.origin), movement_date: day(r.plan_date), status,
-      ...RULES, driver_shift_start: str(r.plan_start).slice(11, 16) || RULES.driver_shift_start, vehicles: fleet.map((x) => str(x.vehicle)), drivers: fleet.map((x) => str(x.driver)), orders, unassigned, trips: mine.map((x) => x.name), estimated_start: mine.map((x) => x.planned_start).sort()[0],
+      ...stampsOf(r), plan_name: str(r.plan_name) || r.name, template: str(r.plan_type) || undefined, cancel_reason: str(r.cancel_reason) || undefined, customer: owners.size === 1 ? [...owners][0]! : str(src.table('Route Plan Type').get(str(r.plan_type))?.customer), warehouse: str(r.depot_location) || str(src.children('Route Plan Result Stop', r.name)[0]?.location) || str(jobs.get(orders[0] ?? '')?.origin), movement_date: day(r.plan_date), status,
+      ...rulesOf(r), sign_above: num(r.fill_percent) / 100 || 1, vehicles: fleet.map((x) => str(x.vehicle)), drivers: fleet.map((x) => str(x.driver)), orders, unassigned, trips: mine.map((x) => x.name), estimated_start: mine.map((x) => x.planned_start).sort()[0],
     }
   })
 
@@ -216,6 +243,7 @@ export function buildDb(src: Records): LiveDb {
     // ERPNext keeps partly delivered quantities on the proof of delivery, which is not read here.
     const share = state === 'Delivered' || state === 'Completed' ? 1 : state === 'Failed' ? 0 : null
     const request = requests.get(str(r.transport_request))
+    const warehouse = request?.source_doctype === 'WMS Shipment Order' ? picked.get(str(request.source_document)) : undefined
     const to = outlets.get(str(r.destination))
     const on = tripOf.get(r.name)
     const items = linesOf(r, src, jobsOfRequest.get(str(r.transport_request)) === 1).map((l) => (share === null ? l : { ...l, delivered_qty: l.qty * share }))
@@ -223,8 +251,9 @@ export function buildDb(src: Records): LiveDb {
       ...stampsOf(r), docstatus: r.docstatus as 1 | 2, reference_number: str(request?.customer_reference) || str(request?.external_reference) || r.name, customer: str(r.customer), outlet: str(r.destination), outlet_name: to?.outlet_name, region: to?.region,
       shipment_date: day(r.planned_pickup) || day(r.planned_delivery) || day(r.job_date), order_category: 'Delivery', service_type: str(r.service_profile), source_address: str(r.origin), destination_address: str(r.destination), remarks: str(r.notes),
       status: r.docstatus === 2 ? 'Cancelled' : (ORDER_STATUS[state] ?? (on?.status === 'Planned' ? 'Scheduled' : 'Pending')),
-      cargo_types: [cargoOf(r.temperature_class)], items, total_qty: num(r.number_of_packages) || items.reduce((n, l) => n + l.qty, 0), total_cbm: num(r.cargo_volume), total_weight_kg: num(r.cargo_weight),
-      plan: on?.plan || planOf.get(r.name) || null, trip: on?.name ?? null, split_from: str(r.parent_transport_job) || null, cancel_reason: str(r.cancellation_reason) || null,
+      cargo_types: [...new Set(items.map((l) => l.cargo_type))], items, total_qty: num(r.number_of_packages) || items.reduce((n, l) => n + l.qty, 0), total_cbm: num(r.cargo_volume), total_weight_kg: num(r.cargo_weight),
+      plan: on?.plan || planOf.get(r.name) || null, trip: on?.name ?? null, split_from: str(r.parent_transport_job) || null,
+      warehouse_order: warehouse && str(request?.source_document), warehouse_status: warehouse && str(warehouse.operational_status), cancel_reason: str(r.cancellation_reason) || null,
     }
   })
 
@@ -247,14 +276,20 @@ export function buildDb(src: Records): LiveDb {
 
   return {
     orders, trips, plans, warehouses, drivers, outlets: [...outlets.values()], vehicles: [...vehicles.values()], items: [...src.table('Item').values()].map(item), brands: [], importBatches: [], savedViews: [], activity, positions,
-    customers: customers.map((name): Customer => ({ name, customer_name: name })), templates: templates(orders, warehouses),
-    settings: { name: 'TMS Settings', delay_reasons: [], late_threshold_minutes: 30, capacity_override_roles: [] },
+    customers: customers.map((name): Customer => ({ name, customer_name: name })), templates: [...types(src, warehouses), ...templates(orders, warehouses, new Set([...src.table('Route Plan Type').values()].map((x) => str(x.customer))))],
+    settings: { name: 'TMS Settings', delay_reasons: ['Traffic', 'Outlet not ready', 'Loading delay', 'Vehicle breakdown', 'Other'], late_threshold_minutes: 30, capacity_override_roles: [] },
   }
 }
 
-/** ERPNext has no planning templates. Every customer with open jobs gets one, starting where most of those jobs are picked up. */
-function templates(orders: readonly DistributionOrder[], warehouses: readonly Warehouse[]): PlanningTemplate[] {
-  const open = Map.groupBy(orders.filter((o) => o.status === 'Pending' && o.customer), (o) => o.customer)
+/** The plan types of ERPNext. The wizard starts from a customer, so a type for all customers is only used inside ERPNext. */
+const types = (src: Records, warehouses: readonly Warehouse[]): PlanningTemplate[] =>
+  [...src.table('Route Plan Type').values()].filter((r) => r.customer).sort((a, b) => (a.name < b.name ? -1 : 1)).map((r) => ({
+    ...stampsOf(r), ...rulesOf(r), template_name: str(r.plan_type_name) || r.name, customer: str(r.customer), order_type: 'Delivery' as const, warehouse: str(r.warehouse) || (warehouses[0]?.name ?? ''),
+  }))
+
+/** A customer with open jobs and no plan type gets a template with the optimizer's own figures, starting where most of those jobs are picked up. */
+function templates(orders: readonly DistributionOrder[], warehouses: readonly Warehouse[], typed: ReadonlySet<string>): PlanningTemplate[] {
+  const open = Map.groupBy(orders.filter((o) => o.status === 'Pending' && o.customer && !typed.has(o.customer)), (o) => o.customer)
   const known = new Set(warehouses.filter((w) => w.latitude).map((w) => w.name))
   return [...open].sort(([a], [b]) => (a < b ? -1 : 1)).map(([customer, list]) => {
     const from = [...Map.groupBy(list.filter((o) => known.has(o.source_address ?? '')), (o) => o.source_address!)].sort((a, b) => b[1].length - a[1].length)[0]?.[0]
@@ -280,7 +315,8 @@ function proposed(run: Row, src: Records, outlets: Map<string, Outlet>, vehicles
       if (before?.outlet === code) {
         before.orders.push(job)
         before.planned_departure = departure
-      } else stops.push({ idx: stops.length + 1, outlet: code, outlet_name: outlets.get(code)?.outlet_name ?? code, latitude: outlets.get(code)?.latitude as number, longitude: outlets.get(code)?.longitude as number, orders: [job], planned_arrival: arrival, planned_departure: departure })
+        if (s.locked) before.locked = true
+      } else stops.push({ idx: stops.length + 1, outlet: code, outlet_name: outlets.get(code)?.outlet_name ?? code, latitude: outlets.get(code)?.latitude as number, longitude: outlets.get(code)?.longitude as number, orders: [job], planned_arrival: arrival, planned_departure: departure, ...(s.locked ? { locked: true } : {}) })
     }
     if (!stops.length) return []
     const loads = stops.flatMap((s) => s.orders.map((o) => jobs.get(o)!))

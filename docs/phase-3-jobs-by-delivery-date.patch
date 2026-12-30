@@ -1,0 +1,52 @@
+diff --git a/quantbit_routing_optimization/adapters/tms.py b/quantbit_routing_optimization/adapters/tms.py
+index 41b61b6..6e6c372 100644
+--- a/quantbit_routing_optimization/adapters/tms.py
++++ b/quantbit_routing_optimization/adapters/tms.py
+@@ -86,13 +86,19 @@ class TMSAdapter(Adapter):
+ 		return row
+ 
+ 	def load_jobs(self, run, names=None):
+-		"""Open jobs for the plan's company that still have load to move, or exactly the named jobs (the list-view button)."""
+-		filters = {"name": ["in", names]} if names else {
+-			"docstatus": 1, "company": run.company, "operational_status": ["in", ["Open", "Planned"]],
+-			"trip_allocation_status": ["in", ["Unallocated", "Partly Allocated"]], "job_date": ["<=", run.plan_date],
+-			"origin": ["is", "set"], "destination": ["is", "set"]}
++		"""Open jobs for the plan's company that still have load to move and are due by the plan date, or exactly the named jobs (the list-view button).
++		A job is due on its delivery date. One without a delivery date is due on its job date."""
++		filters = {"name": ["in", names]}
++		if not names:
++			filters = {"docstatus": 1, "company": run.company, "operational_status": ["in", ["Open", "Planned"]],
++				"trip_allocation_status": ["in", ["Unallocated", "Partly Allocated"]], "origin": ["is", "set"], "destination": ["is", "set"]}
++			dated = frappe.get_all("Transport Job", filters={**filters, "planned_delivery": ["between", ["1900-01-01", getdate(run.plan_date)]]}, pluck="name", limit=0)
++			undated = frappe.get_all("Transport Job", filters={**filters, "planned_delivery": ["is", "not set"], "job_date": ["<=", run.plan_date]}, pluck="name", limit=0)
++			due = dated + undated
++			filters = {"name": ["in", due or [""]]}
+ 		out = []
+-		for name in frappe.get_all("Transport Job", filters=filters, order_by="planned_pickup, name", limit=500, pluck="name"):
++		# Newest delivery first, so the plan day's own orders are never crowded out by old jobs nobody closed.
++		for name in frappe.get_all("Transport Job", filters=filters, order_by="planned_pickup, name" if names else "planned_delivery desc, planned_pickup, name", limit=500, pluck="name"):
+ 			row = self.job_row(name, run)
+ 			if not names and (row["locked_on_trip"] or not flt(row["weight"])):
+ 				continue  # nothing left to plan
+diff --git a/quantbit_routing_optimization/tests/scenarios.py b/quantbit_routing_optimization/tests/scenarios.py
+index 1c6d2ea..392a7f5 100644
+--- a/quantbit_routing_optimization/tests/scenarios.py
++++ b/quantbit_routing_optimization/tests/scenarios.py
+@@ -405,6 +405,17 @@ def s22_a_job_already_on_another_plan_is_flagged():
+ 		check("Load Open Jobs leaves out jobs on another plan", JOB in loaded["skipped"] and JOB not in [r.transport_job for r in frappe.get_doc("Route Plan Run", empty.name).jobs])
+ 	except frappe.ValidationError as e:
+ 		check(f"Load Open Jobs saved without a validation stop ({str(e)[:90]})", False)
++	# a job is loaded for the day it must be delivered, whatever day it was entered
++	from quantbit_routing_optimization.adapters.registry import get_adapter
++	ad, was = get_adapter("TMS"), frappe.db.get_value("Transport Job", JOB, ["job_date", "planned_delivery"])
++	probe = frappe._dict(company=COMPANY, plan_date=getdate(PLAN), plan_start=PLAN, depot_location="TMS-DEMO-MUM", name="probe")
++	due = lambda job_date, delivery: (frappe.db.set_value("Transport Job", JOB, {"job_date": job_date, "planned_delivery": delivery}), JOB in [r["transport_job"] for r in ad.load_jobs(probe)])[1]
++	check("a job due on the plan day is loaded", due("2027-03-01", "2027-03-02 23:59:59"))
++	check("a job due the next day waits", not due("2027-03-01", "2027-03-03 00:00:00"))
++	check("a job due earlier is still loaded", due("2027-03-01", "2027-02-20 10:00:00"))
++	check("a job entered after the plan day but due on it is loaded", due("2027-03-05", "2027-03-02 08:00:00"))
++	check("a job without a delivery date goes by its job date", due("2027-03-01", None) and not due("2027-03-05", None))
++	frappe.db.set_value("Transport Job", JOB, {"job_date": was[0], "planned_delivery": was[1]})
+ 	picker = dict(api.job_query("Transport Job", JOB, "name", 0, 20, {"company": COMPANY, "taken": [], "plan": forced["name"]}))
+ 	check("the job picker warns about it", JOB in picker and "already on plan" in picker[JOB])
+ 	# an accepted plan whose trip is live counts too (read-only look at real data)

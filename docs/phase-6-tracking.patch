@@ -1,0 +1,321 @@
+diff --git a/quantbit_3pl/ils_tms/events/telematics.py b/quantbit_3pl/ils_tms/events/telematics.py
+index 18b8550..9ae8586 100644
+--- a/quantbit_3pl/ils_tms/events/telematics.py
++++ b/quantbit_3pl/ils_tms/events/telematics.py
+@@ -31,6 +31,10 @@ def after_insert(doc, method=None):
+ 	lat, lng = flt(data.get("latitude")), flt(data.get("longitude"))
+ 	frappe.db.set_value("Vehicle", vehicle, {"tms_last_position_lat": lat, "tms_last_position_lng": lng, "tms_last_position_at": at}, update_modified=False)
+ 	trip_name = frappe.db.get_value("Transport Trip", {"vehicle": vehicle, "docstatus": 1, "trip_status": ["in", ("Dispatched", "In Transit")]}, "name")
++	from quantbit_3pl.ils_tms import tracking
++
++	if lat or lng:
++		tracking.store(vehicle, trip_name, at.replace(tzinfo=None), lat, lng, data.get("speed"))
+ 	_process_api_exception(doc, data, vehicle, trip_name, at)
+ 	from quantbit_3pl.ils_tms.exceptions.rules.phase5 import detect_device_tampering
+ 
+@@ -38,6 +42,13 @@ def after_insert(doc, method=None):
+ 	if not trip_name:
+ 		return
+ 	trip = frappe.get_doc("Transport Trip", trip_name)
++	follow_trip(trip, lat, lng, at)
++	if data.get("temperature") is not None:
++		execution.s26_temperature(trip, flt(data["temperature"]))
++
++
++def follow_trip(trip, lat, lng, at):
++	"""Arrival by geofence and route deviation at the next stop of a running trip."""
+ 	frappe.db.set_value("Transport Trip", trip.name, "last_position_at", at, update_modified=False)
+ 	for row in sorted(trip.stops, key=lambda r: r.sequence or 0):
+ 		if row.stop_status in ("Completed", "Skipped", "Failed"):
+@@ -55,8 +66,6 @@ def after_insert(doc, method=None):
+ 			if dev is not None:
+ 				frappe.db.set_value("Transport Trip Stop", row.name, {"deviation_distance": row.deviation_distance, "route_deviation": row.route_deviation, "issue": row.issue}, update_modified=False)
+ 		break
+-	if data.get("temperature") is not None:
+-		execution.s26_temperature(trip, flt(data["temperature"]))
+ 
+ 
+ def _find_vehicle(provider, data):
+diff --git a/quantbit_3pl/ils_tms/tasks.py b/quantbit_3pl/ils_tms/tasks.py
+index 598a3d0..fe0253c 100644
+--- a/quantbit_3pl/ils_tms/tasks.py
++++ b/quantbit_3pl/ils_tms/tasks.py
+@@ -29,10 +29,11 @@ def daily():
+ 	from quantbit_3pl.ils_tms.exceptions.rules.claims import scan_claim_deadlines
+ 	from quantbit_3pl.ils_tms.billing import create_monthly_tms_bills
+ 	from quantbit_3pl.ils_tms.exceptions.rules.part_b import reconcile_source_requests
++	from quantbit_3pl.ils_tms.tracking import purge as purge_positions
+ 
+ 	for fn in (refresh_document_status, refresh_maintenance_due, delivery.s38_pod_overdue,
+ 			   execution.s60_container_free_time, refresh_policies, s114_monitor_carrier_compliance,
+-			   create_monthly_tms_bills, reconcile_source_requests, scan_claim_deadlines):
++			   create_monthly_tms_bills, reconcile_source_requests, scan_claim_deadlines, purge_positions):
+ 		_safe(fn)
+ 
+ 
+diff --git a/quantbit_3pl/ils_tms/tracking.py b/quantbit_3pl/ils_tms/tracking.py
+new file mode 100644
+index 0000000..6d3aab2
+--- /dev/null
++++ b/quantbit_3pl/ils_tms/tracking.py
+@@ -0,0 +1,84 @@
++"""Truck positions: what a tracking provider sends, the history of it, and the track of a trip."""
++import frappe
++from frappe import _
++from frappe.utils import add_days, cint, flt, get_datetime, now_datetime
++
++from quantbit_3pl.ils_tms.settings import setting
++
++RUNNING = ("Dispatched", "In Transit")
++MOST = 1000  # positions in one call
++
++
++def running_trip(vehicle):
++	return frappe.db.get_value("Transport Trip", {"vehicle": vehicle, "docstatus": 1, "trip_status": ["in", RUNNING]}, "name")
++
++
++def store(vehicle, trip, at, lat, lng, speed=None, source="Provider"):
++	"""One point of the history. A point that was sent before is not stored again."""
++	if not frappe.db.exists("Vehicle Position", {"vehicle": vehicle, "at": at}):
++		frappe.get_doc({"doctype": "Vehicle Position", "vehicle": vehicle, "trip": trip, "at": at, "latitude": lat, "longitude": lng,
++			"speed": flt(speed), "source": source}).insert(ignore_permissions=True)
++
++
++def _vehicle(key):
++	for field in ("tms_telematics_vehicle_id", "license_plate", "name"):
++		name = key and frappe.db.get_value("Vehicle", {field: key}, "name")
++		if name:
++			return name
++
++
++@frappe.whitelist(methods=["POST"])
++def record(positions):
++	"""For the tracking provider: [{vehicle_id, latitude, longitude, timestamp, speed}]. `vehicle_id` is the unit's ID or the plate.
++	Times are the site's local time. The truck's last place moves forward only, and arrival at the next stop is set by its geofence."""
++	frappe.has_permission("Vehicle Position", "create", throw=True)
++	positions = frappe.parse_json(positions)
++	if not isinstance(positions, list) or len(positions) > MOST:
++		frappe.throw(_("Send a list of at most {0} positions.").format(MOST))
++	stored, refused = 0, []
++	for n, p in sorted(enumerate(positions), key=lambda x: str(x[1].get("timestamp") or "")):
++		vehicle = _vehicle(str(p.get("vehicle_id") or ""))
++		lat, lng = flt(p.get("latitude")), flt(p.get("longitude"))
++		if not vehicle or not (-90 <= lat <= 90 and -180 <= lng <= 180) or not (lat or lng):
++			refused.append({"row": n, "reason": "unknown vehicle" if not vehicle else "no valid position"})
++			continue
++		try:
++			at = get_datetime(p.get("timestamp")) if p.get("timestamp") else now_datetime()
++		except (ValueError, OverflowError):
++			refused.append({"row": n, "reason": "time not understood"})
++			continue
++		at = at.replace(tzinfo=None)
++		trip = running_trip(vehicle)
++		started = trip and frappe.db.get_value("Transport Trip", trip, "actual_start")
++		if started and at < get_datetime(started):
++			trip = None  # an old point, from before this trip left
++		store(vehicle, trip, at, lat, lng, p.get("speed"))
++		stored += 1
++		last = frappe.db.get_value("Vehicle", vehicle, "tms_last_position_at")
++		if last and at <= get_datetime(last):
++			continue
++		frappe.db.set_value("Vehicle", vehicle, {"tms_last_position_lat": lat, "tms_last_position_lng": lng, "tms_last_position_at": at}, update_modified=False)
++		if trip:
++			from quantbit_3pl.ils_tms.events.telematics import follow_trip
++
++			follow_trip(frappe.get_doc("Transport Trip", trip), lat, lng, at)
++	return {"stored": stored, "refused": refused}
++
++
++@frappe.whitelist()
++def track(trip, points=500):
++	"""Where the truck of this trip has been, thinned to at most `points`."""
++	frappe.get_doc("Transport Trip", trip).check_permission("read")
++	rows = frappe.get_all("Vehicle Position", filters={"trip": trip}, fields=["at", "latitude", "longitude"], order_by="at", limit=0)
++	step = max(1, -(-len(rows) // max(2, cint(points))))
++	kept = rows[::step]
++	if rows and kept[-1] is not rows[-1]:
++		kept.append(rows[-1])
++	return [[r.longitude, r.latitude, str(r.at)] for r in kept]
++
++
++def purge():
++	"""Daily: history older than the number of days in Transport Settings is deleted. 0 keeps everything."""
++	days = cint(setting("tms_position_keep_days", 90))
++	if days > 0:
++		frappe.db.delete("Vehicle Position", {"at": ["<", add_days(now_datetime(), -days)]})
+diff --git a/quantbit_3pl/transport_management_system(tms)/doctype/transport_settings/transport_settings.json b/quantbit_3pl/transport_management_system(tms)/doctype/transport_settings/transport_settings.json
+index c5397eb..993dff5 100644
+--- a/quantbit_3pl/transport_management_system(tms)/doctype/transport_settings/transport_settings.json
++++ b/quantbit_3pl/transport_management_system(tms)/doctype/transport_settings/transport_settings.json
+@@ -4,7 +4,7 @@
+  "module": "Transport Management System(TMS)",
+  "engine": "InnoDB",
+  "creation": "2026-11-27 00:00:00.000000",
+- "modified": "2026-11-27 00:00:00.000000",
++ "modified": "2026-12-30 12:00:00.000000",
+  "owner": "Administrator",
+  "modified_by": "Administrator",
+  "field_order": [
+@@ -90,6 +90,7 @@
+   "layout_column_10_2",
+   "location_update_interval_minutes",
+   "telematics_silence_alert_minutes",
++  "tms_position_keep_days",
+   "layout_section_11",
+   "late_arrival_tolerance_minutes",
+   "route_deviation_tolerance_km",
+@@ -566,6 +567,13 @@
+    "fieldtype": "Float",
+    "default": "2"
+   },
++  {
++   "fieldname": "tms_position_keep_days",
++   "fieldtype": "Int",
++   "label": "Keep Position History (Days)",
++   "default": "90",
++   "description": "Older truck positions are deleted every day. 0 keeps them all."
++  },
+   {
+    "fieldname": "container_free_time_section",
+    "fieldtype": "Section Break",
+@@ -688,4 +696,4 @@
+    "read": 1
+   }
+  ]
+-}
+\ No newline at end of file
++}
+diff --git a/quantbit_3pl/transport_management_system(tms)/doctype/vehicle_position/__init__.py b/quantbit_3pl/transport_management_system(tms)/doctype/vehicle_position/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/quantbit_3pl/transport_management_system(tms)/doctype/vehicle_position/vehicle_position.json b/quantbit_3pl/transport_management_system(tms)/doctype/vehicle_position/vehicle_position.json
+new file mode 100644
+index 0000000..33083f0
+--- /dev/null
++++ b/quantbit_3pl/transport_management_system(tms)/doctype/vehicle_position/vehicle_position.json
+@@ -0,0 +1,107 @@
++{
++ "doctype": "DocType",
++ "name": "Vehicle Position",
++ "module": "Transport Management System(TMS)",
++ "autoname": "hash",
++ "naming_rule": "Random",
++ "creation": "2026-12-30 12:00:00",
++ "modified": "2026-12-30 12:00:00",
++ "modified_by": "Administrator",
++ "owner": "Administrator",
++ "engine": "InnoDB",
++ "in_create": 1,
++ "fields": [
++  {
++   "fieldname": "vehicle",
++   "fieldtype": "Link",
++   "label": "Vehicle",
++   "options": "Vehicle",
++   "reqd": 1,
++   "in_list_view": 1,
++   "in_standard_filter": 1
++  },
++  {
++   "fieldname": "trip",
++   "fieldtype": "Link",
++   "label": "Trip",
++   "options": "Transport Trip",
++   "in_list_view": 1,
++   "in_standard_filter": 1
++  },
++  {
++   "fieldname": "at",
++   "fieldtype": "Datetime",
++   "label": "At",
++   "reqd": 1,
++   "in_list_view": 1,
++   "search_index": 1
++  },
++  {
++   "fieldname": "latitude",
++   "fieldtype": "Float",
++   "label": "Latitude",
++   "precision": "6",
++   "in_list_view": 1
++  },
++  {
++   "fieldname": "longitude",
++   "fieldtype": "Float",
++   "label": "Longitude",
++   "precision": "6",
++   "in_list_view": 1
++  },
++  {
++   "fieldname": "speed",
++   "fieldtype": "Float",
++   "label": "Speed (km/h)"
++  },
++  {
++   "fieldname": "source",
++   "fieldtype": "Data",
++   "label": "Source"
++  }
++ ],
++ "field_order": [
++  "vehicle",
++  "trip",
++  "at",
++  "latitude",
++  "longitude",
++  "speed",
++  "source"
++ ],
++ "permissions": [
++  {
++   "role": "System Manager",
++   "read": 1,
++   "report": 1,
++   "create": 1,
++   "delete": 1
++  },
++  {
++   "role": "TMS Administrator",
++   "read": 1,
++   "report": 1,
++   "create": 1
++  },
++  {
++   "role": "Transport Operations Manager",
++   "read": 1,
++   "report": 1
++  },
++  {
++   "role": "Transport Operations User",
++   "read": 1,
++   "report": 1
++  },
++  {
++   "role": "Transport Dispatcher",
++   "read": 1,
++   "report": 1
++  }
++ ],
++ "sort_field": "at",
++ "sort_order": "DESC",
++ "links": [],
++ "actions": []
++}
+\ No newline at end of file
+diff --git a/quantbit_3pl/transport_management_system(tms)/doctype/vehicle_position/vehicle_position.py b/quantbit_3pl/transport_management_system(tms)/doctype/vehicle_position/vehicle_position.py
+new file mode 100644
+index 0000000..9a3372e
+--- /dev/null
++++ b/quantbit_3pl/transport_management_system(tms)/doctype/vehicle_position/vehicle_position.py
+@@ -0,0 +1,11 @@
++import frappe
++from frappe.model.document import Document
++
++
++class VehiclePosition(Document):
++	pass
++
++
++def on_doctype_update():
++	frappe.db.add_index("Vehicle Position", ["vehicle", "at"])
++	frappe.db.add_index("Vehicle Position", ["trip", "at"])

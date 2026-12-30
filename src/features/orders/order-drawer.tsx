@@ -94,6 +94,7 @@ function Body({ o }: { o: OrderDetail }) {
           <Fact label={t('Weight')}>{fmtKg(o.weightKg)} kg</Fact>
           <Fact label={t('Cargo')}><CargoChips types={o.cargoTypes} max={5} /></Fact>
           {o.remarks && <Fact label={t('Remarks')}>{o.remarks}</Fact>}
+          {o.warehouseStatus && <Fact label={t('Warehouse')}>{t(o.warehouseStatus)} <span className="font-mono text-muted">{o.warehouseOrder}</span></Fact>}
           {o.splitFrom && <Fact label={t('Split from')}><span className="font-mono">{o.splitFrom}</span></Fact>}
           {o.cancelReason && <Fact label={t('Cancel reason')}>{o.cancelReason}</Fact>}
         </dl>

@@ -21,6 +21,7 @@ import { keys } from '@/services/queryKeys'
 import { PlanBadge } from '../plan-status'
 import { refreshPlans } from '../queries'
 import { ConflictDialog, FinalizeDialog, GenerateDialog, LogDialog, MoveDialog, ReasonDialog, usePlanStep, useTotals } from './dialogs'
+import { PlanList } from './plan-list'
 import type { DropTarget } from './rows'
 import { createSession, project, SessionContext, truckOf, useBoard, useBoardSession, type Drag } from './session'
 import { UnassignedPanel, UnusedVehicles } from './side-panel'
@@ -188,7 +189,7 @@ function Workspace({ view, onView }: { view: View; onView: (v: View) => void }) 
         <div className="flex min-h-0 flex-1 gap-2">
           {left && (
             <Panel title={t('Trips ({0})', totals.trips)} side="left" closed={wide && !open.left} onToggle={wide && view !== 'list' ? () => panels.toggle('left') : undefined} className={cn(wide && view !== 'list' ? 'w-85 self-start max-h-full' : 'flex-1')}>
-              <Trips grid={view === 'list' && wide} />
+              {view === 'list' ? <PlanList /> : <Trips />}
             </Panel>
           )}
           {view === 'timeline' && <Panel title={t('Timeline')} className="flex-1"><div data-scroller role="region" aria-label={t('Trips by time')} tabIndex={0} className="min-h-0 flex-1 overflow-auto -outline-offset-2"><Timeline /></div></Panel>}
@@ -256,7 +257,7 @@ function PlanActions({ view, onView, totals, wide }: { view: View; onView: (v: V
   )
 }
 
-function Trips({ grid }: { grid: boolean }) {
+function Trips() {
   const layout = useBoard((s) => s.layout)
   const board = useBoard((s) => s.board)
   const picked = useBoard((s) => s.picked)
@@ -279,7 +280,7 @@ function Trips({ grid }: { grid: boolean }) {
         {needle && <p role="status" className="mt-1.5 text-xs">{hits.length ? t('On {0}', hits.map((x) => x.name ?? x.vehicle).join(', ')) : loose ? t('Only among the unassigned jobs') : t('Not in this plan')}</p>}
       </div>
       <div data-scroller="trips" role="region" aria-label={t('Trip cards')} tabIndex={0} className="min-h-0 flex-1 overflow-y-auto p-2.5 -outline-offset-2">
-        {layout.trips.length ? <ul className={cn('grid items-start gap-2.5', grid && 'grid-cols-[repeat(auto-fill,minmax(19rem,1fr))]')}>{layout.trips.map((x) => <TripCard key={x.vehicle} vehicle={x.vehicle} needle={needle} />)}</ul> : <p className="p-2 text-sm text-muted">{t('No trips yet.')}</p>}
+        {layout.trips.length ? <ul className="grid items-start gap-2.5">{layout.trips.map((x) => <TripCard key={x.vehicle} vehicle={x.vehicle} needle={needle} />)}</ul> : <p className="p-2 text-sm text-muted">{t('No trips yet.')}</p>}
       </div>
     </>
   )

@@ -27,6 +27,7 @@ export function orderColumns(actions: OrderActions): TableColumn<OrderRow>[] {
     { id: 'cbm', header: t('CBM'), width: 80, priority: 5, align: 'end', sortable: true, cell: (o) => fmtCbm(o.cbm) },
     { id: 'weight', header: t('Weight, kg'), width: 100, priority: 6, align: 'end', sortable: true, cell: (o) => fmtKg(o.weightKg) },
     { id: 'status', header: t('Status'), width: 160, priority: 1, sortable: true, cell: (o) => <StatusBadge status={o.status} /> },
+    { id: 'warehouse', header: t('Warehouse'), width: 176, priority: 10, cell: (o) => text(o.warehouseStatus && t(o.warehouseStatus)) },
     {
       id: 'actions',
       header: t('Actions'),
