@@ -98,12 +98,19 @@ export function along(path: readonly Position[], share: number): { lng: number; 
 }
 
 export async function loadMapFile<T>(url: string): Promise<T> {
-  // A file of the app itself, not a call to the backend.
-  // eslint-disable-next-line no-restricted-globals
-  const r = await fetch(url)
-  if (!r.ok) throw new Error(`Map file: ${r.status}`)
-  return (await r.json()) as T
+  const get = async () => {
+    // A file of the app itself, not a call to the backend.
+    // eslint-disable-next-line no-restricted-globals
+    const r = await fetch(url)
+    if (!r.ok) throw new Error(`Map file: ${r.status}`)
+    return (await r.json()) as T
+  }
+  // One dropped request should not leave the map without its streets.
+  return get().catch(() => new Promise((done) => setTimeout(done, 1000)).then(get))
 }
 let network: Promise<RoadNetwork> | undefined
 /** Bundled with the app. It covers the ways between the places in the demo data. */
-export const loadNetwork = () => (network ??= loadMapFile<NetworkFile>(networkUrl).then(createNetwork))
+export const loadNetwork = () => (network ??= loadMapFile<NetworkFile>(networkUrl).then(createNetwork, (e: unknown) => {
+  network = undefined
+  throw e
+}))

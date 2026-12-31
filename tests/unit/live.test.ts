@@ -4,6 +4,7 @@ import { evaluateRoute } from '@/domain/planning'
 import { ConflictError } from '@/services/errors'
 import { createLiveClient, toLiveError } from '@/services/live/client'
 import { createLiveTransport } from '@/services/liveTransport'
+import { totalsOf } from '@/features/planning/board/totals'
 
 type Row = Record<string, unknown> & { name: string }
 const T1 = '2026-12-01 08:00:00.000001'
@@ -57,8 +58,8 @@ function site() {
     const method = pathname.split('/').at(-1)
     if (method === 'frappe.client.get_time_zone') return send({ message: { time_zone: 'Asia/Muscat' } })
     if (method === 'frappe.auth.get_logged_user') return send({ message: 'a@b.c' })
-    if (method === 'quantbit_routing_optimization.api.plan_side') return send({ message: { manage: true, log: [{ at: '2026-12-02 07:00:00', by: 'a@b.c', text: 'Reopened: late order' }] } })
-    if (method === 'quantbit_routing_optimization.api.job_details') return send({ message: { transport_job: searchParams.get('job'), weight: 1000 } })
+    if (method === 'quantbit_3pl.quantbit_routing_optimization.api.plan_side') return send({ message: { manage: true, log: [{ at: '2026-12-02 07:00:00', by: 'a@b.c', text: 'Reopened: late order' }] } })
+    if (method === 'quantbit_3pl.quantbit_routing_optimization.api.job_details') return send({ message: { transport_job: searchParams.get('job'), weight: 1000 } })
     const q = { doctype: searchParams.get('doctype')!, fields: JSON.parse(searchParams.get('fields')!) as string[], filters: JSON.parse(searchParams.get('filters')!) as [string, string, unknown][] }
     if (deny.has(q.doctype)) return send({ exc_type: 'PermissionError' }, 403)
     reads.push(q)
@@ -181,7 +182,7 @@ it('solves, stores the planner\'s layout, and accepts, overrides and cancels thr
   await api.planning.override(ref, 'V1', 'Asked by the client')
   await api.planning.finalize(ref)
   await api.planning.cancel(ref, 'Not needed')
-  const prefix = '/api/method/quantbit_routing_optimization.api.'
+  const prefix = '/api/method/quantbit_3pl.quantbit_routing_optimization.api.'
   expect(s.writes).toEqual([
     ['POST', `${prefix}solve_plan`, { name: 'P1' }], ['POST', `${prefix}save_layout`, { name: 'P1', modified: T1, trips: [{ vehicle: 'V2', stops: [{ orders: ['J2', 'J1'], locked: 1 }] }] }],
     ['POST', `${prefix}allow_overload`, { name: 'P1', modified: T1, vehicle: 'V1', reason: 'Asked by the client' }], ['POST', `${prefix}accept_plan`, { name: 'P1', modified: T1 }], ['POST', `${prefix}cancel_plan`, { name: 'P1', modified: T1, reason: 'Not needed' }],
@@ -229,4 +230,12 @@ it('fetches a new token once when the old one is refused', async () => {
   }))
   expect(await createLiveClient('').post('x', {})).toBe(1)
   expect(sent).toEqual(['t1', 't2'])
+})
+it('keeps the board working when a trip of an accepted plan was given another truck', async () => {
+  s.tables.Vehicle!.push(row('V3', { docstatus: 0, tms_active: 1, tms_vehicle_type: 'BOX', tms_maximum_weight: 2000, tms_maximum_volume: 10 }))
+  s.tables['Route Plan Run']![0]!.status = 'Accepted'
+  Object.assign(s.tables['Transport Trip']![0]!, { route_plan_run: 'P1', vehicle: 'V3' })
+  const board = await api.planning.board('P1')
+  expect(board.trucks.map((x) => [x.id, x.driver])).toEqual([['V1', 'D1'], ['V2', ''], ['V3', 'D1']])
+  expect(totalsOf(board, board.layout).trips).toBe(1)
 })

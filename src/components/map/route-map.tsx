@@ -151,8 +151,9 @@ export default function RouteMap({ view, origin, routes, loose, vehicles, track,
       try {
         const style = await bundledStyle(getPref('theme'))
         if (gone) return
-        m.setStyle(style)
-        m.once('idle', setup)
+        // `diff: false` so that `style.load` always follows. It does not wait for every line to be drawn, as `idle` does.
+        m.setStyle(style, { diff: false })
+        m.once('style.load', setup)
         const close = () => {
           if (m.getZoom() < 11) return
           m.off('zoomend', close)
@@ -161,7 +162,9 @@ export default function RouteMap({ view, origin, routes, loose, vehicles, track,
         m.on('zoomend', close)
       } catch {
         // Routes and stops still show on an empty ground.
-        if (!gone) setup()
+        if (gone) return
+        m.setStyle({ version: 8, sources: {}, layers: [] }, { diff: false })
+        m.once('style.load', setup)
       }
     }
     if (TILES) {

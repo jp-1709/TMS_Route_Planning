@@ -1,6 +1,6 @@
 # Live connection to ERPNext
 
-`VITE_API_MODE=live` runs the app on the records of `quantbit_3pl` and `quantbit_routing_optimization`. The Excel import needs `quantbit_3pl` with `ils_tms/order_import.py` (phase 3).
+`VITE_API_MODE=live` runs the app on the records of `quantbit_3pl`. The Excel import needs `quantbit_3pl` with `ils_tms/order_import.py` (phase 3).
 
 ## Run it
 

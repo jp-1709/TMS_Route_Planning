@@ -87,9 +87,12 @@ type Result = 'all' | 'part' | 'none'
 const RESULTS: [Result, string][] = [['all', 'Delivered'], ['part', 'Partial'], ['none', 'Failed']]
 const OF = { Delivered: 'all', Partial: 'part', Failed: 'none' } as const
 
+/** A trip submitted in ERPNext has left without a start time. Its planned start stands in, or today when that is still to come. */
+const startOf = (trip: TripModel, now: string) => trip.actualStart ?? (trip.plannedStart < now ? trip.plannedStart : `${now.slice(0, 10)} 00:00:00`)
+
 export function StopForm({ trip, stop, onClose }: { trip: TripModel; stop: TripStopModel; onClose: () => void }) {
   const clock = useClock()
-  const start = trip.actualStart!
+  const start = startOf(trip, clock())
   const [arrival, setArrival] = useState(() => stop.actualArrival?.slice(11, 16) ?? startValue(clock(), stop.plannedArrival))
   const [departure, setDeparture] = useState(() => stop.actualDeparture?.slice(11, 16) ?? '')
   const [result, setResult] = useState<Result>(stop.outcome ? OF[stop.outcome] : 'all')
@@ -152,7 +155,7 @@ export function StopForm({ trip, stop, onClose }: { trip: TripModel; stop: TripS
 export function CloseForm({ trip, onClose }: { trip: TripModel; onClose: () => void }) {
   const clock = useClock()
   const settings = useQuery(settingsQuery).data
-  const start = trip.actualStart!
+  const start = startOf(trip, clock())
   const last = trip.stops.map((s) => s.actualDeparture ?? '').sort().at(-1) || start
   const [end, setEnd] = useState(() => {
     const now = clock()

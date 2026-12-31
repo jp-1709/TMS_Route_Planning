@@ -78,7 +78,11 @@ const lines = (list: Line[]) => collection([feature({ type: 'MultiLineString', c
 
 let oman: Promise<OmanFile> | undefined
 export async function bundledStyle(theme: Theme): Promise<StyleSpecification> {
-  const f = await (oman ??= loadMapFile<OmanFile>(omanUrl))
+  // A failed load is not kept, so the next map asks again.
+  const f = await (oman ??= loadMapFile<OmanFile>(omanUrl).catch((e: unknown) => {
+    oman = undefined
+    throw e
+  }))
   const source = (data: FeatureCollection, more: object = {}) => ({ type: 'geojson' as const, data, maxzoom: 14, ...more })
   return {
     version: 8,

@@ -228,13 +228,16 @@ export function buildDb(src: Records): LiveDb {
       const reason = reasons.get(order)
       return reason ? { order, code: reasonCode(reason), detail: reason } : { order, code: 'not_routed', detail: accepted ? 'Its trip was cancelled or changed in ERPNext' : 'The plan has not been generated yet' }
     })
+    // A truck swapped in ERPNext after the plan was accepted carries its trip, so the plan has to know it too.
+    const planned = new Set(fleet.map((x) => str(x.vehicle)))
+    const swapped = mine.filter((x) => !planned.has(x.vehicle) && vehicles.has(x.vehicle))
     const states = mine.map((x) => x.status)
     const status: PlanStatus = cancelled ? 'Cancelled' : !accepted ? 'Draft' : states.length && states.every((s) => s === 'Completed') ? 'Completed' : states.some((s) => s === 'Dispatched' || s === 'Completed') ? 'Dispatched' : 'Finalized'
     for (const id of orders) if (status === 'Draft' || on.has(id)) planOf.set(id, r.name)
     const owners = new Set(orders.map((id) => str(jobs.get(id)!.customer)))
     return {
       ...stampsOf(r), plan_name: str(r.plan_name) || r.name, template: str(r.plan_type) || undefined, cancel_reason: str(r.cancel_reason) || undefined, customer: owners.size === 1 ? [...owners][0]! : str(src.table('Route Plan Type').get(str(r.plan_type))?.customer), warehouse: str(r.depot_location) || str(src.children('Route Plan Result Stop', r.name)[0]?.location) || str(jobs.get(orders[0] ?? '')?.origin), movement_date: day(r.plan_date), status,
-      ...rulesOf(r), sign_above: num(r.fill_percent) / 100 || 1, vehicles: fleet.map((x) => str(x.vehicle)), drivers: fleet.map((x) => str(x.driver)), orders, unassigned, trips: mine.map((x) => x.name), estimated_start: mine.map((x) => x.planned_start).sort()[0],
+      ...rulesOf(r), sign_above: num(r.fill_percent) / 100 || 1, vehicles: [...planned, ...new Set(swapped.map((x) => x.vehicle))], drivers: [...fleet.map((x) => str(x.driver)), ...new Map(swapped.map((x) => [x.vehicle, x.driver])).values()], orders, unassigned, trips: mine.map((x) => x.name), estimated_start: mine.map((x) => x.planned_start).sort()[0],
     }
   })
 
