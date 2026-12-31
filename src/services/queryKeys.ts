@@ -13,6 +13,7 @@ export const keys = {
     list: (q: OrderQuery) => ['orders', 'list', q] as const,
     counts: (q: OrderQuery) => ['orders', 'counts', q] as const,
     detail: (id: string) => ['orders', 'detail', id] as const,
+    wmsReady: ['orders', 'wms-ready'] as const,
   },
   items: {
     all: ['items'] as const,

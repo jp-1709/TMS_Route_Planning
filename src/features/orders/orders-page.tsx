@@ -10,10 +10,9 @@ import { ColumnChooser, Pagination } from '@/components/data/table-tools'
 import { Page } from '@/components/shell/page'
 import { Button } from '@/components/ui/button'
 import { SearchInput } from '@/components/ui/form'
-import { canTransition, isOrderEditable, type OrderTab } from '@/domain/status'
+import { canTransition, isOrderEditable } from '@/domain/status'
 import { t, tn } from '@/i18n'
-import { cn } from '@/lib/cn'
-import { fmtCbm, fmtInt, fmtKg } from '@/lib/format'
+import { fmtCbm, fmtKg } from '@/lib/format'
 import { useSearchText, useWidth } from '@/lib/hooks'
 import { getPref, setPrefs, usePref } from '@/lib/prefs'
 import type { SheetExport } from '@/lib/spreadsheet'
@@ -25,6 +24,8 @@ import { orderColumns } from './columns'
 import { OrderFilters } from './order-filters'
 import type { OrderActions, OrderDialog } from './order-menu'
 import { orderCountsQuery, orderQuery, ordersQuery, refreshOrders, useOrderChange } from './queries'
+import { OrderTabs, TABS, type OrdersView } from './order-tabs'
+import { WmsReady } from './wms-ready'
 import { clearedFilters, effectiveSort, hasOrderFilters, toOrderQuery, type OrdersSearch } from './search'
 
 const OrderDrawer = lazy(() => import('./order-drawer'))
@@ -36,7 +37,6 @@ const SplitDialog = lazy(() => dialogs().then((m) => ({ default: m.SplitDialog }
 const ConflictDialog = lazy(() => dialogs().then((m) => ({ default: m.ConflictDialog })))
 const DocumentDialog = lazy(() => import('./delivery-document').then((m) => ({ default: m.DocumentDialog })))
 
-const TABS: [OrderTab, string][] = [['pending', 'Pending'], ['scheduled', 'Scheduled'], ['completed', 'Completed'], ['all', 'All']]
 const NO_CHOICE: Record<string, boolean> = {}
 const rowId = (o: OrderRow) => o.id
 const rowLabel = (o: OrderRow) => t('order {0}', o.id)
@@ -84,6 +84,10 @@ export function OrdersPage({ search }: { search: OrdersSearch }) {
     [navigate],
   )
   const view = useCallback((o: OrderRow) => update({ open: o.id }, true), [update])
+  const changeTab = (v: OrdersView) => {
+    selection.set(new Map())
+    update(v === 'wms' ? { wms: true, tab: undefined, status: undefined, open: undefined } : { wms: undefined, tab: v, status: undefined })
+  }
   const closeDrawer = useCallback(() => update({ open: undefined }, true), [update])
   const start = useCallback((kind: OrderDialog, orders: OrderRow[]) => setDialog({ kind, orders }), [])
   const actions = useMemo<OrderActions>(() => ({ view, start }), [view, start])
@@ -111,38 +115,13 @@ export function OrdersPage({ search }: { search: OrdersSearch }) {
       title={t('Distribution Orders')}
       actions={
         <>
-          <Button onClick={() => exportRows()} disabled={!page?.total}><Download /> {t('Export')}</Button>
+          <Button onClick={() => exportRows()} disabled={!page?.total || search.wms}><Download /> {t('Export')}</Button>
           <Button variant="primary" onClick={() => update({ create: true }, true)}><Plus /> {t('Order')}</Button>
         </>
       }
     >
-      <div role="tablist" aria-label={t('Order status')} className="flex gap-1 overflow-x-auto border-b px-4">
-        {TABS.map(([tab, label], i) => {
-          const on = query.tab === tab
-          return (
-            <button
-              key={tab}
-              type="button"
-              role="tab"
-              aria-selected={on}
-              aria-controls="orders-panel"
-              tabIndex={on ? 0 : -1}
-              onKeyDown={(e) => {
-                const step = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0
-                if (!step) return
-                const next = (i + step + TABS.length) % TABS.length
-                update({ tab: TABS[next]![0], status: undefined })
-                ;(e.currentTarget.parentElement?.children[next] as HTMLElement | undefined)?.focus()
-              }}
-              onClick={() => update({ tab, status: undefined })}
-              className={cn('-mb-px flex h-10 shrink-0 items-center gap-2 border-b-2 border-transparent px-3 text-sm font-medium text-muted hover:text-text', on && 'border-primary-text text-text')}
-            >
-              {t(label)}
-              <span className="text-xs font-normal text-muted">{counts.data ? fmtInt(counts.data[tab]) : '…'}</span>
-            </button>
-          )
-        })}
-      </div>
+      <OrderTabs view={search.wms ? 'wms' : query.tab} counts={counts.data} onChange={changeTab} />
+      {search.wms ? <WmsReady /> : <>
       <div className="flex flex-wrap items-center gap-2 px-4 py-3">
         <OrderSearch value={search.q ?? ''} onChange={(q) => update({ q })} />
         <OrderFilters search={search} onChange={update} />
@@ -198,6 +177,7 @@ export function OrdersPage({ search }: { search: OrdersSearch }) {
         <BulkBar selection={selection} onStart={start} onExport={exportRows} />
         <Pagination page={query.page} size={size} total={page?.total ?? 0} onPage={(p) => update({ page: p === 1 ? undefined : p }, true)} onSize={(n) => update({ size: n === 50 ? undefined : n })} />
       </div>
+      </>}
       <Suspense>
         {search.open && <OrderDrawer id={search.open} onClose={closeDrawer} actions={actions} />}
         {search.create && <OrderForm onClose={() => update({ create: undefined }, true)} onCreated={(id) => update({ create: undefined, tab: undefined, open: id })} />}

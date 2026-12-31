@@ -6,6 +6,8 @@ import { CARGO_TYPES, type CargoType } from '@/services/types'
 /** What the orders screen keeps in the URL. Defaults are left out to keep links short. */
 export interface OrdersSearch {
   tab?: OrderTab
+  /** The list of picked warehouse orders instead of the orders. */
+  wms?: boolean
   q?: string
   from?: string
   to?: string
@@ -36,6 +38,7 @@ function list<T extends string>(v: unknown, allowed?: readonly T[]): T[] | undef
 export function validateOrdersSearch(s: Record<string, unknown>): OrdersSearch {
   const out: OrdersSearch = {
     tab: typeof s.tab === 'string' && s.tab in ORDER_TABS && s.tab !== 'pending' ? (s.tab as OrderTab) : undefined,
+    wms: s.wms === true || undefined,
     q: str(s.q),
     from: date(s.from),
     to: date(s.to),

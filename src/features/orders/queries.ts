@@ -17,6 +17,8 @@ export const orderCountsQuery = (q: OrderQuery) => {
   const base: OrderQuery = { ...q, tab: 'all', status: undefined, sort: undefined, page: 1, size: 1 }
   return queryOptions({ queryKey: keys.orders.counts(base), queryFn: ({ signal }) => api.orders.tabCounts(base, signal), staleTime: STALE.orders, placeholderData: keepPreviousData })
 }
+/** Shared by the tab's count and its list. The open tab asks again every minute. */
+export const wmsReadyQuery = queryOptions({ queryKey: keys.orders.wmsReady, queryFn: ({ signal }) => api.orders.wmsReady(signal), staleTime: STALE.orders })
 export const orderQuery = (id: string) =>
   queryOptions({ queryKey: keys.orders.detail(id), queryFn: ({ signal }) => api.orders.get(id, signal), staleTime: STALE.orders })
 export const outletsQuery = queryOptions({ queryKey: keys.outlets, queryFn: api.masters.outlets, staleTime: STALE.masters })

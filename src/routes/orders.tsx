@@ -5,7 +5,7 @@ import { toOrderQuery, validateOrdersSearch } from '@/features/orders/search'
 
 export const Route = createFileRoute('/orders')({
   validateSearch: validateOrdersSearch,
-  loaderDeps: ({ search: { open: _open, create: _create, ...list } }) => list,
+  loaderDeps: ({ search: { open: _open, create: _create, wms: _wms, ...list } }) => list,
   // Starts the requests on hover or navigation without holding the screen back.
   loader: ({ context, deps }) => {
     const query = toOrderQuery(deps)

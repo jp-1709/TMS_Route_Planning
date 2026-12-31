@@ -7,6 +7,7 @@ import { DOCTYPE, type DocRef } from '../transport'
 import type { DistributionOrder, DistributionOrderItem, FilterValue, FrappeDoc, Item, Plan } from '../types'
 import { mockControls } from './controls'
 import { importHandlers } from './import-handlers'
+import { wmsReadyHandlers } from './wms-ready-handlers'
 import { activityOf, DEMO_USER, now, query, stamp, type MockDb } from './db'
 import { DEMO_TODAY } from './seed'
 import { layoutOf, planContext, truckFor } from './plan-context'
@@ -230,6 +231,7 @@ export function attention(db: MockDb, today: string, clock: string) {
 
 type Args = Record<string, unknown>
 export const handlers: Record<string, (db: MockDb, args: Args, signal?: AbortSignal) => unknown> = {
+  ...wmsReadyHandlers,
   ...importHandlers,
   ...planningHandlers,
   ...tripHandlers,

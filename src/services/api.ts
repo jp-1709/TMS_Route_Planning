@@ -4,6 +4,7 @@ import type { StopRecord, TripModel, TripRow, TripStopModel, BatchModel, BoardMo
 import { fromItemFields, toItemRow, toOrderDetail, toOrderRow, toOutletRef, type ItemFields, type OrderDetailDoc } from './mappers'
 import { camelDoc, snakeDoc, type Camel } from './camel'
 import type { ImportOrder } from '@/domain/order-import'
+import type { WmsReadyList, WmsSent } from './types/wms-ready'
 import type { Layout } from '@/domain/planning'
 import type { PlanStatus, TripStatus } from '@/domain/status'
 import { loadList } from '@/domain/trip'
@@ -172,6 +173,9 @@ const orders = {
     })
     return parse(orderSchema, doc, 'order').name
   },
+  /** Warehouse orders that are not in Distribution yet. */
+  wmsReady: (signal?: AbortSignal) => call<WmsReadyList>('orders.wms_ready', {}, { signal }),
+  addFromWms: (list: string[]) => call<WmsSent[]>('orders.wms_add', { orders: list }),
   cancel: async (list: RecordRef[], reason: string) => toBulk(await call<RawBulk>('orders.cancel', { orders: refs(list), reason })),
   changeDate: async (list: RecordRef[], date: string) => toBulk(await call<RawBulk>('orders.change_date', { orders: refs(list), date })),
   assignToPlan: async (list: RecordRef[], plan: string) => toBulk(await call<RawBulk>('orders.assign_to_plan', { orders: refs(list), plan })),

@@ -7,6 +7,7 @@ import { collection, query } from './mock/db'
 import { attention, find, handlers } from './mock/handlers'
 import { dayDoc } from './mock/report-handlers'
 import { DOCTYPE, type DocTypeName, type Transport } from './transport'
+import type { WmsReadyList, WmsSent } from './types/wms-ready'
 import type { DistributionOrder, Driver, FrappeDoc, ImportBatch, Item, LayoutDoc, Outlet, Plan, PlanBoardDoc, PlanningTemplate, Session, TripDetailDoc, Vehicle } from './types'
 
 /** Methods that only read. Their rules are the same as in the demo, on other records. */
@@ -16,6 +17,7 @@ const POLL_MS = 3_000
 /** ERPNext makes a request, a job and their ledger rows for every order, so a large block would run into its time limit. */
 const ORDERS_PER_REQUEST = 10
 const IMPORT = 'quantbit_3pl.ils_tms.order_import.'
+const WMS = 'quantbit_3pl.ils_tms.wms_orders.'
 const ROUTING = 'quantbit_3pl.quantbit_routing_optimization.api.'
 const SOLVE_LIMIT_MS = 10 * 60_000
 const TRIP = 'quantbit_3pl.ils_tms.trip_actions.'
@@ -163,6 +165,24 @@ export function createLiveTransport({ baseUrl = '', client = createLiveClient(ba
     return done
   }
 
+  /** Picked warehouse orders, in small blocks like the import. Orders of a block that failed are reported, those before it are saved. */
+  async function addFromWms({ orders }: Args) {
+    const list = orders as string[]
+    const done: WmsSent[] = []
+    for (let i = 0; i < list.length; i += ORDERS_PER_REQUEST) {
+      try {
+        done.push(...(await client.post<WmsSent[]>(`${WMS}add`, { orders: list.slice(i, i + ORDERS_PER_REQUEST) })))
+      } catch (e) {
+        if (!done.length) throw e
+        const message = `Not confirmed by ERPNext. Refresh the list to see whether it was added. ${e instanceof Error ? e.message : ''}`.trim()
+        done.push(...list.slice(i).map((order): WmsSent => ({ order, state: 'Failed', message })))
+        break
+      }
+    }
+    await load(true)
+    return done
+  }
+
   /** The files uploaded so far. Accounts without access to them see none. */
   async function uploads(limit: number): Promise<ImportBatch[]> {
     const rows = await client.get<(FrappeDoc & { file_name: string; received_at: string; order_count: number; line_count: number })[]>(`${IMPORT}recent`, { limit }).catch((e: unknown) => {
@@ -173,6 +193,8 @@ export function createLiveTransport({ baseUrl = '', client = createLiveClient(ba
   }
 
   const writes: Record<string, (args: Args, signal?: AbortSignal) => Promise<unknown>> = {
+    'orders.wms_ready': (_args, signal) => client.get<WmsReadyList>(`${WMS}ready`, {}, signal),
+    'orders.wms_add': addFromWms,
     'imports.existing_references': ({ references }) => client.post<string[]>(`${IMPORT}existing_references`, { references }),
     'imports.commit_orders': importOrders,
     'planning.create': ({ plan }) => createPlan(plan as Plan),
